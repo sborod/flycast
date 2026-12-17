@@ -932,7 +932,7 @@ public:
 				}
 				break;
 
-			/* fall back to the canonical implementations for better precision
+			// Faster NEON path; differs in rounding from the canonical implementation.
 			case shop_fipr:
 				Add(x9, x28, op.rs1.reg_offset());
 				Ld1(v0.V4S(), MemOperand(x9));
@@ -963,7 +963,6 @@ public:
 				Add(x9, x28, op.rd.reg_offset());
 				St1(v5.V4S(), MemOperand(x9));
 				break;
-			*/
 
 			case shop_frswap:
 				Add(x9, x28, op.rs1.reg_offset());
