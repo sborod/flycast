@@ -1099,6 +1099,100 @@ static void upload_vertex_indices()
 	glCheck();
 }
 
+// Only reorder disjoint draws, within one list and pass. The index buffer
+// already contains primitive restarts and any winding corrections.
+static void groupCourtDraws()
+{
+	auto& ctx = *gl.rendContext;
+	if (ctx.isRTT || !gl.prim_restart_fixed_supported || !config::PerStripSorting
+			|| settings.content.gameId != "MK-5118650" || !ctx.sortedTriangles.empty())
+		return;
+	struct Box {
+		float x, y, X, Y;
+		bool overlaps(const Box& b) const {
+			return x <= b.X && y <= b.Y && X >= b.x && Y >= b.y;
+		}
+		void add(const Box& b) {
+			x = std::min(x, b.x); y = std::min(y, b.y);
+			X = std::max(X, b.X); Y = std::max(Y, b.Y);
+		}
+	};
+	struct Group { Box box; unsigned polygon, first, last; };
+	struct Part { unsigned first, count, next; };
+	static std::vector<Group> groups;
+	static std::vector<Part> parts;
+	static std::vector<u32> output;
+	output.clear();
+	output.reserve(ctx.idx.size() + 1024);
+	const auto& m = ShaderUniforms.ndcMat;
+	auto submit = [&](std::vector<PolyParam>& list, unsigned begin, unsigned end) {
+		groups.clear();
+		parts.clear();
+		for (unsigned n = begin; n < end; ++n) {
+			auto& p = list[n];
+			if (p.count < 3)
+				continue;
+			Box b{1e30f, 1e30f, -1e30f, -1e30f};
+			for (u32 j = 0; j < p.count; ++j) {
+				u32 i = ctx.idx[p.first + j];
+				if (i == ~0u)
+					continue;
+				const auto& v = ctx.verts[i];
+				if (!(v.z > 0.f) || !std::isfinite(v.x) || !std::isfinite(v.y)) {
+					b = {-1e30f, -1e30f, 1e30f, 1e30f};
+					break;
+				}
+				b.add({v.x, v.y, v.x, v.y});
+			}
+			b.x -= 2; b.X += 2; b.y -= 2; b.Y += 2;
+			if (b.x*m[0][0]+m[3][0] > 1 || b.X*m[0][0]+m[3][0] < -1
+					|| b.y*m[1][1]+m[3][1] > 1 || b.Y*m[1][1]+m[3][1] < -1) {
+				p.count = 0;
+				continue;
+			}
+			const unsigned part = parts.size();
+			parts.push_back({p.first, p.count, ~0u});
+			bool merged = false;
+			for (unsigned k = groups.size(); k > 0 && groups.size()-k < 32; --k) {
+				auto& g = groups[k-1];
+				const auto& prior = list[g.polygon];
+				if (prior.texture == p.texture && prior.isp.full == p.isp.full
+						&& prior.pcw.full == p.pcw.full && p.equivalentIgnoreCullingDirection(prior)) {
+					parts[g.last].next = part;
+					g.last = part;
+					g.box.add(b);
+					p.count = 0;
+					merged = true;
+					break;
+				}
+				if (g.box.overlaps(b))
+					break;
+			}
+			if (!merged)
+				groups.push_back({b, n, part, part});
+		}
+		for (const auto& g : groups) {
+			auto& p = list[g.polygon];
+			p.first = output.size();
+			for (unsigned j = g.first; j != ~0u; j = parts[j].next) {
+				const auto& s = parts[j];
+				if (g.first != j)
+					output.push_back(~0u);
+				output.insert(output.end(), ctx.idx.begin()+s.first, ctx.idx.begin()+s.first+s.count);
+			}
+			p.count = output.size() - p.first;
+		}
+	};
+	RenderPass prev{};
+	for (const auto& pass : ctx.render_passes) {
+		submit(ctx.global_param_op, prev.op_count, pass.op_count);
+		submit(ctx.global_param_pt, prev.pt_count, pass.pt_count);
+		submit(ctx.global_param_tr, prev.tr_count, pass.tr_count);
+		prev = pass;
+	}
+	ctx.idx.swap(output);
+}
+
 bool OpenGLRenderer::renderFrame(int width, int height)
 {
 	if (!config::EmulateFramebuffer)
@@ -1242,6 +1336,7 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	//Main VBO
 	gl.vbo.geometry->update(&gl.rendContext->verts[0], gl.rendContext->verts.size() * sizeof(decltype(gl.rendContext->verts[0])));
 
+	groupCourtDraws();
 	upload_vertex_indices();
 
 	//Modvol VBO
