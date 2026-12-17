@@ -50,6 +50,7 @@ struct DynaRBI : RuntimeBlockInfo
 	DynaRBI(Sh4Context& sh4ctx, Sh4CodeBuffer& codeBuffer)
 	: sh4ctx(sh4ctx), codeBuffer(codeBuffer) {}
 	u32 Relink() override;
+	int conditionReg = -1;
 
 private:
 	Sh4Context& sh4ctx;
@@ -289,9 +290,8 @@ public:
 
 		// scheduler
 		Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
-		Cmp(w1, 0);
 		Label cycles_remaining;
-		B(&cycles_remaining, pl);
+		Tbz(w1, 31, &cycles_remaining);
 		Mov(w0, block->vaddr);
 		GenCall(arm64_intc_sched);
 		Mov(w1, w0);
@@ -1000,6 +1000,12 @@ public:
 			}
 			regalloc.OpEnd(&op);
 		}
+		if (block->BlockType == BET_Cond_0 || block->BlockType == BET_Cond_1)
+		{
+			shil_param cond(block->has_jcond ? reg_pc_dyn : reg_sr_T);
+			if (regalloc.IsAllocg(cond))
+				static_cast<DynaRBI*>(block)->conditionReg = regalloc.MapRegister(cond).GetCode();
+		}
 		regalloc.Cleanup();
 
 		block->relink_offset = (u32)GetBuffer()->GetCursorOffset();
@@ -1232,16 +1238,21 @@ public:
 				// if (*jdyn == 0)
 				//   next_pc = branch_pc_value;
 
-				if (block->has_jcond)
-					Ldr(w11, sh4_context_mem_operand(&sh4ctx.jdyn));
-				else
-					Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
-
-				Cmp(w11, block->BlockType & 1);
-
+				int nr = static_cast<DynaRBI*>(block)->conditionReg;
+				const Register cond = nr < 0 ? w11 : Register(nr, 32);
+				if (nr < 0)
+				{
+					if (block->has_jcond)
+						Ldr(w11, sh4_context_mem_operand(&sh4ctx.jdyn));
+					else
+						Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
+				}
 				Label branch_not_taken;
-
-				B(ne, &branch_not_taken);
+				// Keep both 4-word slots so that a later unlink can restore them.
+				if (block->BlockType & 1)
+					Cbz(cond, &branch_not_taken);
+				else
+					Cbnz(cond, &branch_not_taken);
 #ifndef NO_BLOCK_LINKING
 				if (block->pBranchBlock != NULL)
 				{
