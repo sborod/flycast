@@ -932,7 +932,7 @@ public:
 				}
 				break;
 
-			// Faster NEON path; differs in rounding from the canonical implementation.
+			/* fall back to the canonical implementations for better precision
 			case shop_fipr:
 				Add(x9, x28, op.rs1.reg_offset());
 				Ld1(v0.V4S(), MemOperand(x9));
@@ -963,6 +963,7 @@ public:
 				Add(x9, x28, op.rd.reg_offset());
 				St1(v5.V4S(), MemOperand(x9));
 				break;
+			*/
 
 			case shop_frswap:
 				Add(x9, x28, op.rs1.reg_offset());
@@ -1488,7 +1489,9 @@ public:
 
 			Bind(&reenterLabel);
 			Ldr(x28, MemOperand(sp));	// Set context
+#ifdef FAST_MMU
 			Mov(x27, reinterpret_cast<uintptr_t>(mmuAddressLUT));
+#endif
 		}
 		else
 		{
@@ -1765,20 +1768,24 @@ private:
 	{
 		if (mmu_enabled())
 		{
+#ifdef FAST_MMU
 			Label inCache;
 			Label done;
 
 			Lsr(w1, w0, 12);
 			Ldr(w1, MemOperand(x27, x1, LSL, 2));
 			Cbnz(w1, &inCache);
+#endif
 			Mov(w1, write);
 			Mov(w2, block->vaddr + op.guest_offs - (op.delay_slot ? 2 : 0));	// pc
 			GenCallRuntime(mmuDynarecLookup);
+#ifdef FAST_MMU
 			B(&done);
 			Bind(&inCache);
 			And(w0, w0, 0xFFF);
 			Orr(w0, w0, w1);
 			Bind(&done);
+#endif
 		}
 	}
 
@@ -2430,8 +2437,6 @@ public:
 				break;
 			}
 		}
-		verify(found);
-
 		const u32 rn = (armv8_op >> 5) & 31;
 		if (!found || rn != (useMemBase ? 27u : 28u))
 		{
