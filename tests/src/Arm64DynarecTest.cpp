@@ -233,5 +233,99 @@ TEST_F(Arm64DynarecTest, TranslatedAccess)
 		EXPECT_EQ(value, Sh4cntx.r[2]);
 	}
 }
+
+TEST_F(Arm64DynarecTest, FloatingLoadRewrite)
+{
+	// FMOV.S @R1,FR2; FMOV.S FR2,@R3; MOV.L @R3,R4
+	load({0xf218, 0xf32a, 0x6432});
+	constexpr u32 ram = 0x8c100000;
+	constexpr u32 pvrId = 0xa05f8000;
+	Sh4cntx.r[3] = ram + 16;
+	for (u32 addr : {ram, pvrId, pvrId, ram})
+	{
+		addrspace::write32(ram, 0x7f9abcde);
+		Sh4cntx.r[1] = addr;
+		Sh4cntx.r[4] = 0;
+		const u32 expected = addrspace::read32(addr);
+		execute();
+		u32 bits;
+		memcpy(&bits, &Sh4cntx.fr[2], sizeof(bits));
+		EXPECT_EQ(expected, bits);
+		EXPECT_EQ(expected, Sh4cntx.r[4]);
+		EXPECT_EQ(expected, addrspace::read32(Sh4cntx.r[3]));
+	}
+}
+
+TEST_F(Arm64DynarecTest, DynamicCallAndReturn)
+{
+	// JSR @R4; ADD #-1,R0; BRA end; ADD #-8,R1; RTS; ADD #1,R2; end:
+	load({0x440b, 0x70ff, 0xa002, 0x71f8, 0x000b, 0x7201});
+	for (u32 x : {0u, 42u, 0xffffffffu, 0x80000000u})
+	{
+		Sh4cntx.r[0] = Sh4cntx.r[1] = Sh4cntx.r[2] = x;
+		Sh4cntx.r[4] = pc + 8;
+		execute();
+		EXPECT_EQ(x - 1, Sh4cntx.r[0]);
+		EXPECT_EQ(x - 8, Sh4cntx.r[1]);
+		EXPECT_EQ(x + 1, Sh4cntx.r[2]);
+		EXPECT_EQ(pc + 4, Sh4cntx.pr);
+	}
+}
+
+TEST_F(Arm64DynarecTest, AliasedLoadRewrite)
+{
+	load({0x6112, 0x6213}); // MOV.L @R1,R1; MOV R1,R2
+	for (u32 addr : {0x8c100000u, 0xa05f8000u, 0xa05f8000u, 0x8c100000u})
+	{
+		addrspace::write32(0x8c100000, 0xdeadbeef);
+		const u32 expected = addrspace::read32(addr);
+		Sh4cntx.r[1] = addr;
+		execute();
+		EXPECT_EQ(expected, Sh4cntx.r[1]);
+		EXPECT_EQ(expected, Sh4cntx.r[2]);
+	}
+}
+
+TEST_F(Arm64DynarecTest, RelinkBothExits)
+{
+	// CMP/EQ #0,R0; BF target; MOV #1,R1; BRA end; NOP; target: MOV #2,R1
+	load({0x8800, 0x8b02, 0xe101, 0xa001, 0x0009, 0xe102});
+	for (int pass = 0; pass < 4; ++pass)
+	{
+		for (u32 value : {0u, 1u, 0u, 1u})
+		{
+			Sh4cntx.r[0] = value;
+			Sh4cntx.r[1] = 0;
+			execute();
+			EXPECT_EQ(1u + value, Sh4cntx.r[1]);
+		}
+		auto block = bm_GetBlock(pc);
+		ASSERT_TRUE(block);
+		ASSERT_NE(nullptr, block->pNextBlock);
+		ASSERT_NE(nullptr, block->pBranchBlock);
+		emu.getSh4Executor()->Start();
+		bm_DiscardBlock(pass % 2 ? block->pBranchBlock : block->pNextBlock);
+		emu.getSh4Executor()->Stop();
+	}
+}
+
+TEST_F(Arm64DynarecTest, FloatStoreQueueAndRam)
+{
+	load({0xf12a}); // FMOV.S FR2,@R1
+	for (u32 addr : {0x8c100000u, 0xe0000028u, 0xe0000028u, 0x8c100000u})
+	{
+		const u32 bits = addr == 0x8c100000 ? 0x80000000u : 0x7f9abcdeu;
+		Sh4cntx.r[1] = addr;
+		memcpy(&Sh4cntx.fr[2], &bits, sizeof(bits));
+		memset(Sh4cntx.sq_buffer, 0, sizeof(Sh4cntx.sq_buffer));
+		addrspace::write32(0x8c100000, 42);
+		execute();
+		if (addr == 0x8c100000)
+			EXPECT_EQ(bits, addrspace::read32(addr));
+		else
+			EXPECT_EQ(0, memcmp(Sh4cntx.sq_buffer[1].data + 8, &bits, sizeof(bits)));
+	}
+}
+
 } // namespace
 #endif
