@@ -134,8 +134,8 @@ public:
 		pending_flushes.clear();
 
 		// Flush normally
-		for (auto const& reg : reg_alloced)
-			FlushReg(reg.first, false);
+		for (auto& reg : reg_alloced)
+			WriteBackReg(reg.first, reg.second);
 
 		// Hard flush all dirty regs. Useful for troubleshooting
 //		while (!reg_alloced.empty())
@@ -355,8 +355,8 @@ private:
 		}
 		else
 		{
-			for (auto const& reg : reg_alloced)
-				FlushReg(reg.first, false);
+			for (auto& reg : reg_alloced)
+				WriteBackReg(reg.first, reg.second);
 		}
 	}
 
