@@ -1,5 +1,6 @@
 #include "glcache.h"
 #include "gles.h"
+#include "strip_batch.h"
 #include "quad.h"
 #include "hw/pvr/ta.h"
 #ifndef LIBRETRO
@@ -1101,11 +1102,9 @@ static void upload_vertex_indices()
 
 // Only reorder disjoint draws, within one list and pass. The index buffer
 // already contains primitive restarts and any winding corrections.
-static void groupCourtDraws()
+void gles::groupCourtDraws(rend_context& ctx, const glm::mat4& m)
 {
-	auto& ctx = *gl.rendContext;
-	if (ctx.isRTT || !gl.prim_restart_fixed_supported || !config::PerStripSorting
-			|| settings.content.gameId != "MK-5118650" || !ctx.sortedTriangles.empty())
+	if (ctx.isRTT || !ctx.sortedTriangles.empty())
 		return;
 	struct Box {
 		float x, y, X, Y;
@@ -1124,7 +1123,6 @@ static void groupCourtDraws()
 	static std::vector<u32> output;
 	output.clear();
 	output.reserve(ctx.idx.size() + 1024);
-	const auto& m = ShaderUniforms.ndcMat;
 	auto submit = [&](std::vector<PolyParam>& list, unsigned begin, unsigned end) {
 		groups.clear();
 		parts.clear();
@@ -1336,7 +1334,8 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	//Main VBO
 	gl.vbo.geometry->update(&gl.rendContext->verts[0], gl.rendContext->verts.size() * sizeof(decltype(gl.rendContext->verts[0])));
 
-	groupCourtDraws();
+	if (gl.prim_restart_fixed_supported && config::PerStripSorting && settings.content.gameId == "MK-5118650")
+		gles::groupCourtDraws(*gl.rendContext, ShaderUniforms.ndcMat);
 	upload_vertex_indices();
 
 	//Modvol VBO
