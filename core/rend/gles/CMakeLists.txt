@@ -3,6 +3,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         gldraw.cpp
         gles.cpp
         gles.h
+        strip_batch.h
         gltex.cpp
         quad.cpp
         postprocess.cpp

@@ -50,6 +50,7 @@ struct DynaRBI : RuntimeBlockInfo
 	DynaRBI(Sh4Context& sh4ctx, Sh4CodeBuffer& codeBuffer)
 	: sh4ctx(sh4ctx), codeBuffer(codeBuffer) {}
 	u32 Relink() override;
+	int conditionReg = -1;
 
 private:
 	Sh4Context& sh4ctx;
@@ -57,6 +58,29 @@ private:
 };
 
 static u64 jmp_stack;
+static int memSlots;
+static bool useMemBase;
+
+static void selectMemoryLayout(Sh4CodeBuffer& buf)
+{
+	// BL has signed imm26, in units of 4 bytes. Check both ends of RX,
+	// including the possible extra UXTB/UXTH in front of BL.
+	const intptr_t first = (intptr_t)CC_RW2RX(buf.getBase());
+	const intptr_t last = first + buf.getSize() - 4;
+	constexpr intptr_t limit = 128 * 1024 * 1024;
+	bool directCalls = buf.getSize() < limit;
+	for (intptr_t target : {
+		(intptr_t)addrspace::read8SX32, (intptr_t)addrspace::read16SX32,
+		(intptr_t)addrspace::read32, (intptr_t)addrspace::read64,
+		(intptr_t)addrspace::write8, (intptr_t)addrspace::write16,
+		(intptr_t)addrspace::write32, (intptr_t)addrspace::write64 })
+		directCalls &= !(target & 3) && target - first < limit && target - last >= -limit;
+	// x27 holds the translation table in MMU mode. A far store may need
+	// a zero extension, four instructions for the target address and BLR.
+	useMemBase = directCalls && !mmu_enabled();
+	memSlots = directCalls ? (useMemBase ? 2 : 3) : 6;
+}
+
 static Arm64UnwindInfo unwinder;
 
 static void (*mainloop)(void *context);
@@ -266,9 +290,8 @@ public:
 
 		// scheduler
 		Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
-		Cmp(w1, 0);
 		Label cycles_remaining;
-		B(&cycles_remaining, pl);
+		Tbz(w1, 31, &cycles_remaining);
 		Mov(w0, block->vaddr);
 		GenCall(arm64_intc_sched);
 		Mov(w1, w0);
@@ -977,6 +1000,12 @@ public:
 			}
 			regalloc.OpEnd(&op);
 		}
+		if (block->BlockType == BET_Cond_0 || block->BlockType == BET_Cond_1)
+		{
+			shil_param cond(block->has_jcond ? reg_pc_dyn : reg_sr_T);
+			if (regalloc.IsAllocg(cond))
+				static_cast<DynaRBI*>(block)->conditionReg = regalloc.MapRegister(cond).GetCode();
+		}
 		regalloc.Cleanup();
 
 		block->relink_offset = (u32)GetBuffer()->GetCursorOffset();
@@ -1121,7 +1150,7 @@ public:
 			die("1..8 bytes");
 			break;
 		}
-		EnsureCodeSize(start_instruction, read_memory_rewrite_size);
+		EnsureCodeSize(start_instruction, memSlots);
 	}
 
 	void GenWriteMemorySlow(u32 size)
@@ -1152,7 +1181,7 @@ public:
 			die("1..8 bytes");
 			break;
 		}
-		EnsureCodeSize(start_instruction, write_memory_rewrite_size);
+		EnsureCodeSize(start_instruction, memSlots);
 	}
 
 	void Mov_2ops(const Register& rd, uint64_t imm)
@@ -1209,16 +1238,21 @@ public:
 				// if (*jdyn == 0)
 				//   next_pc = branch_pc_value;
 
-				if (block->has_jcond)
-					Ldr(w11, sh4_context_mem_operand(&sh4ctx.jdyn));
-				else
-					Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
-
-				Cmp(w11, block->BlockType & 1);
-
+				int nr = static_cast<DynaRBI*>(block)->conditionReg;
+				const Register cond = nr < 0 ? w11 : Register(nr, 32);
+				if (nr < 0)
+				{
+					if (block->has_jcond)
+						Ldr(w11, sh4_context_mem_operand(&sh4ctx.jdyn));
+					else
+						Ldr(w11, sh4_context_mem_operand(&sh4ctx.sr.T));
+				}
 				Label branch_not_taken;
-
-				B(ne, &branch_not_taken);
+				// Keep both 4-word slots so that a later unlink can restore them.
+				if (block->BlockType & 1)
+					Cbz(cond, &branch_not_taken);
+				else
+					Cbnz(cond, &branch_not_taken);
 #ifndef NO_BLOCK_LINKING
 				if (block->pBranchBlock != NULL)
 				{
@@ -1439,6 +1473,8 @@ public:
 		unwinder.saveReg(0, x29, 16);
 		unwinder.saveReg(0, x30, 8);
 
+		if (useMemBase)
+			Mov(x27, x0);
 		Sub(x0, x0, sizeof(Sh4Context));
 		Label reenterLabel;
 		if (mmu_enabled())
@@ -1453,7 +1489,9 @@ public:
 
 			Bind(&reenterLabel);
 			Ldr(x28, MemOperand(sp));	// Set context
+#ifdef FAST_MMU
 			Mov(x27, reinterpret_cast<uintptr_t>(mmuAddressLUT));
+#endif
 		}
 		else
 		{
@@ -1643,7 +1681,7 @@ public:
 			GenCall(writeStoreQueue32);
 		else
 			GenCall(writeStoreQueue64);
-		EnsureCodeSize(start_instruction, write_memory_rewrite_size);
+		EnsureCodeSize(start_instruction, memSlots);
 	}
 
 private:
@@ -1655,7 +1693,8 @@ private:
 	{
 		ptrdiff_t offset = reinterpret_cast<uintptr_t>(function) - reinterpret_cast<uintptr_t>(CC_RW2RX(GetBuffer()->GetStartAddress<void*>()));
 		verify((offset & 3) == 0);
-		if (offset < -128 * 1024 * 1024 || offset > 128 * 1024 * 1024)
+		const ptrdiff_t distance = offset - static_cast<ptrdiff_t>(GetBuffer()->GetCursorOffset());
+		if (distance < -128 * 1024 * 1024 || distance >= 128 * 1024 * 1024)
 		{
 			Mov(x4, reinterpret_cast<uintptr_t>(function));
 			Blr(x4);
@@ -1729,20 +1768,24 @@ private:
 	{
 		if (mmu_enabled())
 		{
+#ifdef FAST_MMU
 			Label inCache;
 			Label done;
 
 			Lsr(w1, w0, 12);
 			Ldr(w1, MemOperand(x27, x1, LSL, 2));
 			Cbnz(w1, &inCache);
+#endif
 			Mov(w1, write);
 			Mov(w2, block->vaddr + op.guest_offs - (op.delay_slot ? 2 : 0));	// pc
 			GenCallRuntime(mmuDynarecLookup);
+#ifdef FAST_MMU
 			B(&done);
 			Bind(&inCache);
 			And(w0, w0, 0xFFF);
 			Orr(w0, w0, w1);
 			Bind(&done);
+#endif
 		}
 	}
 
@@ -1900,30 +1943,30 @@ private:
 
 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
 
-		// WARNING: the rewrite code relies on having 2 ops before the memory access
-		// Update rewrite (and perhaps read_memory_rewrite_size) if adding or removing code
+		const Register& base = useMemBase ? x27 : x28;
 		Ubfx(x1, x0, 0, 29);
-		Add(x1, x1, sizeof(Sh4Context), LeaveFlags);
+		if (!useMemBase)
+			Add(x1, x1, sizeof(Sh4Context), LeaveFlags);
 
 		switch (op.size)
 		{
 		case 1:
-			Ldrsb(w0, MemOperand(x28, x1));
+			Ldrsb(w0, MemOperand(base, x1));
 			break;
 
 		case 2:
-			Ldrsh(w0, MemOperand(x28, x1));
+			Ldrsh(w0, MemOperand(base, x1));
 			break;
 
 		case 4:
-			Ldr(w0, MemOperand(x28, x1));
+			Ldr(w0, MemOperand(base, x1));
 			break;
 
 		case 8:
-			Ldr(x0, MemOperand(x28, x1));
+			Ldr(x0, MemOperand(base, x1));
 			break;
 		}
-		EnsureCodeSize(start_instruction, read_memory_rewrite_size);
+		EnsureCodeSize(start_instruction, memSlots);
 
 		return true;
 	}
@@ -2042,30 +2085,30 @@ private:
 
 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
 
-		// WARNING: the rewrite code relies on having 2 ops before the memory access
-		// Update rewrite (and perhaps write_memory_rewrite_size) if adding or removing code
+		const Register& base = useMemBase ? x27 : x28;
 		Ubfx(x7, x0, 0, 29);
-		Add(x7, x7, sizeof(Sh4Context), LeaveFlags);
+		if (!useMemBase)
+			Add(x7, x7, sizeof(Sh4Context), LeaveFlags);
 
 		switch(op.size)
 		{
 		case 1:
-			Strb(w1, MemOperand(x28, x7));
+			Strb(w1, MemOperand(base, x7));
 			break;
 
 		case 2:
-			Strh(w1, MemOperand(x28, x7));
+			Strh(w1, MemOperand(base, x7));
 			break;
 
 		case 4:
-			Str(w1, MemOperand(x28, x7));
+			Str(w1, MemOperand(base, x7));
 			break;
 
 		case 8:
-			Str(x1, MemOperand(x28, x7));
+			Str(x1, MemOperand(base, x7));
 			break;
 		}
-		EnsureCodeSize(start_instruction, write_memory_rewrite_size);
+		EnsureCodeSize(start_instruction, memSlots);
 
 		return true;
 	}
@@ -2229,8 +2272,6 @@ private:
 	std::vector<const VRegister*> call_fregs;
 	Arm64RegAlloc regalloc;
 	RuntimeBlockInfo* block = NULL;
-	const int read_memory_rewrite_size = 5;	// ubfx, add, ldr for fast access. calling a handler can use more than 3 depending on offset
-	const int write_memory_rewrite_size = 5; // ubfx, add, str
 	Sh4Context& sh4ctx;
 	Sh4CodeBuffer& codeBuffer;
 };
@@ -2318,6 +2359,7 @@ public:
 		jitWriteProtect(*codeBuffer, false);
 		compiler = new Arm64Assembler(*sh4ctx, *codeBuffer);
 
+		selectMemoryLayout(*codeBuffer);
 		compiler->GenMainloop();
 
 		delete compiler;
@@ -2395,10 +2437,13 @@ public:
 				break;
 			}
 		}
-		verify(found);
-
-		// Skip the preceding ops (add, ubfx)
-		u32 *code_rewrite = code_ptr - 2;
+		const u32 rn = (armv8_op >> 5) & 31;
+		if (!found || rn != (useMemBase ? 27u : 28u))
+		{
+			jitWriteProtect(*codeBuffer, true);
+			return false;
+		}
+		u32 *code_rewrite = code_ptr - (rn == 27 ? 1 : 2);
 		Arm64Assembler *assembler = new Arm64Assembler(*sh4ctx, *codeBuffer, code_rewrite);
 		if (is_read)
 			assembler->GenReadMemorySlow(size);

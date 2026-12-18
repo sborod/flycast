@@ -716,7 +716,8 @@ struct ChannelEx
 	static void StepAll(SampleType& mixl, SampleType& mixr)
 	{
 		for (ChannelEx& channel : Chans)
-			channel.Step(mixl, mixr);
+			if (channel.enabled)
+				channel.Step(mixl, mixr);
 	}
 
 	void SetAegState(EGState newstate)
