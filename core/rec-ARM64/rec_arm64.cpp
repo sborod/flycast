@@ -1546,6 +1546,12 @@ public:
 		Cbz(w0, &end_mainloop);
 		Mov(x29, lr);				// Save link register in case we return
 		GenCallRuntime(UpdateSystem_INTC);
+#ifdef LIBRETRO_FRAME_CLOCK
+		// Interrupt dispatch can yield at VBlank even without a pending IRQ.
+		// Both pc and the new timeslice balance are already in the context.
+		Ldr(w2, sh4_context_mem_operand(&sh4ctx.CpuRunning));
+		Cbz(w2, &end_mainloop);
+#endif
 		Cbnz(w0, &do_interrupts);
 		Mov(lr, x29);
 		Ldr(w0, sh4_context_mem_operand(&sh4ctx.cycle_counter));

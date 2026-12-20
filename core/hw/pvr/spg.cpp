@@ -45,6 +45,11 @@ static bool maple_int_pending;
 extern void retro_setfps(double fps);
 #endif
 
+u32 spg_FieldCycles()
+{
+	return Line_Cycles * pvr_numscanlines;
+}
+
 void CalculateSync()
 {
 	u32 pixel_clock = PIXEL_CLOCK / (FB_R_CTRL.vclk_div ? 1 : 2);
@@ -332,4 +337,12 @@ void spg_Deserialize(Deserializer& deser)
 	deser >> Frame_Cycles;
 	deser >> lightgun_line;
 	deser >> lightgun_hpos;
+#ifdef LIBRETRO_FRAME_CLOCK
+	// CalculateSync would rewind the scanline and reschedule the interrupt.
+	// Restore only the derived AV metadata and preserve the serialized phase.
+	if (!Line_Cycles || !pvr_numscanlines || pvr_numscanlines > 1024
+			|| Line_Cycles > SH4_MAIN_CLOCK / pvr_numscanlines)
+		throw Deserializer::Exception("Invalid SPG field in save state");
+	retro_setfps(double(SH4_MAIN_CLOCK) / spg_FieldCycles());
+#endif
 }

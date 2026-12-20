@@ -169,6 +169,23 @@ static void handle_cb(sched_list& sched)
 		sh4_sched_request(&sched - &sch_list[0], std::max(0, re_sch - jitter));
 }
 
+#ifdef LIBRETRO_FRAME_CLOCK
+static u64 budgetEnd;
+static bool yieldRequested;
+void sh4_sched_yield()
+{
+	yieldRequested = true;
+}
+
+void sh4_sched_set_budget(u32 fieldCycles)
+{
+	// Register writes can postpone the next VBlank indefinitely. Yield
+	// after one field's worth of work plus the dispatch quantum in that case.
+	budgetEnd = sh4_sched_now64() + fieldCycles + SH4_TIMESLICE;
+	yieldRequested = false;
+}
+#endif
+
 void sh4_sched_tick(int cycles)
 {
 	if (Sh4cntx.sh4_sched_next >= 0)
@@ -185,6 +202,12 @@ void sh4_sched_tick(int cycles)
 		}
 	}
 	sh4_sched_ffts();
+#ifdef LIBRETRO_FRAME_CLOCK
+	// Stop() also zeros cycle_counter. A yield must retain the current
+	// timeslice remainder, including across serialization and resume.
+	if (yieldRequested || sh4_sched_now64() >= budgetEnd)
+		Sh4cntx.CpuRunning = false;
+#endif
 }
 
 void sh4_sched_reset(bool hard)

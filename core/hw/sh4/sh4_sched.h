@@ -45,6 +45,10 @@ bool sh4_sched_is_scheduled(int id);
 	Tick for *cycles*
 */
 void sh4_sched_tick(int cycles);
+#ifdef LIBRETRO_FRAME_CLOCK
+void sh4_sched_set_budget(u32 fieldCycles);
+void sh4_sched_yield();
+#endif
 
 void sh4_sched_ffts();
 void sh4_sched_reset(bool hard);
