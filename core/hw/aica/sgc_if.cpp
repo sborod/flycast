@@ -26,6 +26,7 @@
 #include "audio/audiostream.h"
 #include "hw/gdrom/gdrom_if.h"
 #include "cfg/option.h"
+#include "log/BitSet.h"
 #include "serialize.h"
 
 #include <algorithm>
@@ -416,6 +417,7 @@ enum PCMSType
 struct ChannelEx
 {
 	static ChannelEx Chans[64];
+	static inline u64 activeMask = 0;
 
 	ChannelCommonData* ccd;
 
@@ -557,7 +559,6 @@ struct ChannelEx
 		static void (Lfo::*PLFOWS_CALC[4])();
 	} lfo;
 
-	bool enabled;	//set to false to 'freeze' the channel
 	bool quiet;
 	int ChannelNumber;
 
@@ -592,17 +593,26 @@ struct ChannelEx
 		disable();
 	}
 
+	bool isEnabled() const
+	{
+		return (activeMask & (u64{1} << ChannelNumber)) != 0;
+	}
+
+	void setEnabled(bool enabled)
+	{
+		const u64 bit = u64{1} << ChannelNumber;
+		if (enabled)
+			activeMask |= bit;
+		else
+			activeMask &= ~bit;
+	}
+
 	void disable()
 	{
-		enabled = false;
+		setEnabled(false);
 		SetAegState(EG_Release);
 		AEG.SetValue(0x3FF);
 		CA = 0;
-	}
-
-	void enable()
-	{
-		enabled = true;
 	}
 
 	SampleType InterpolateSample()
@@ -635,30 +645,17 @@ struct ChannelEx
 
 		const s64 mac = -a0 * sample + b1 * FEG.prev1 - b2 * FEG.prev2 - FEG.fractSave;	// 20+COEF_BITS bits
 		sample = mac >> COEF_BITS;
-		FEG.fractSave = ((s64)sample << COEF_BITS) - mac;
+		FEG.fractSave = sample * (s64{1} << COEF_BITS) - mac;
 		FEG.prev2 = FEG.prev1;
 		sample = std::clamp(sample, -512 * 1024, 512 * 1024 - 1);
 		FEG.prev1 = sample;
 		return sample;
 	}
 
-	bool Step(SampleType& oLeft, SampleType& oRight, SampleType& oDsp)
+	void Step(SampleType& mixl, SampleType& mixr)
 	{
-		if (!enabled) {
-			oLeft = oRight = oDsp = 0;
-			return false;
-		}
-
-		SampleType sample = InterpolateSample() << 4;
+		SampleType sample = InterpolateSample() * 16;
 		sample = lowPassFilter(sample);
-
-
-		//Volume & Mixer processing
-		//All attenuations are added together then applied and mixed :)
-
-		//offset is up to 511
-		//*Att is up to 511
-		//logtable handles up to 1024, anything >=255 is mute
 
 		u32 ofsatt;
 		if (ccd->VOFF == 1)
@@ -670,17 +667,13 @@ struct ChannelEx
 			ofsatt = lfo.alfo + (AEG.GetValue() >> 2);
 			ofsatt = std::min(ofsatt, (u32)255); // make sure it never gets more 255 -- it can happen with some alfo/aeg combinations
 		}
-		u32 const max_att = ((16 << 4) - 1) - ofsatt;
-		
-		s32* logtable = ofsatt + tl_lut;
-
-		u32 dl = std::min(VolMix.DLAtt, max_att);
-		u32 dr = std::min(VolMix.DRAtt, max_att);
-		u32 ds = std::min(VolMix.DSPAtt, max_att);
-
-		oLeft = FPMul<s64>(sample, logtable[dl], 19);	// 16 bits
-		oRight = FPMul<s64>(sample, logtable[dr], 19);	// 16 bits
-		oDsp = FPMul<s64>(sample, logtable[ds], 15);	// 20 bits
+		// UpdateAtts adds at most TL and two send levels to ofsatt.
+		// Each is <= 255, and the table is zero from index 255 onward.
+		static_assert(4 * 255 < std::size(tl_lut));
+		const s32 *logtable = tl_lut + ofsatt;
+		SampleType oLeft = FPMul<s64>(sample, logtable[VolMix.DLAtt], 19);	// 16 bits
+		SampleType oRight = FPMul<s64>(sample, logtable[VolMix.DRAtt], 19);	// 16 bits
+		SampleType oDsp = FPMul<s64>(sample, logtable[VolMix.DSPAtt], 15);	// 20 bits
 
 		clip_verify((s16)oLeft == oLeft);
 		clip_verify((s16)oRight == oRight);
@@ -690,21 +683,15 @@ struct ChannelEx
 		clip_verify((s64)sample * oDsp >= 0);
 
 		(this->*StepAEG)();
-		if (enabled)
+		if (isEnabled())
 		{
-			(this->*StepFEG)();
+			if (FEG.active)
+				(this->*StepFEG)();
 			(this->*StepStream)();
 			lfo.Step();
 		}
-		return true;
-	}
 
-	void Step(SampleType& mixl, SampleType& mixr)
-	{
-		SampleType oLeft, oRight, oDsp;
-
-		Step(oLeft, oRight, oDsp);
-
+		// A channel that just stopped still contributes its final sample.
 		*VolMix.DSPOut += oDsp;
 		if (oLeft + oRight == 0 && !config::DSPEnabled)
 			oLeft = oRight = oDsp >> 4;
@@ -715,9 +702,15 @@ struct ChannelEx
 
 	static void StepAll(SampleType& mixl, SampleType& mixr)
 	{
-		for (ChannelEx& channel : Chans)
-			if (channel.enabled)
-				channel.Step(mixl, mixr);
+		u64 pending = activeMask;
+		while (pending != 0)
+		{
+			const int i = Common::LeastSignificantSetBit(pending);
+			Chans[i].Step(mixl, mixr);
+			// Like a linear scan, observe the current state of all higher slots.
+			// Shift by i (at most 63), even when there are no slots left.
+			pending = activeMask & (~u64{1} << i);
+		}
 	}
 
 	void SetAegState(EGState newstate)
@@ -746,7 +739,7 @@ struct ChannelEx
 		if (AEG.state != EG_Release)
 			return;
 
-		enable();
+		setEnabled(true);
 
 		// reset AEG
 		SetAegState(EG_Attack);
@@ -1092,8 +1085,8 @@ void ChannelEx::StepDecodeSample(u32 CA)
 		break;
 
 	case PCM8:
-		s0 = readAicaRam<s8>(SA + CA) << 8;
-		s1 = readAicaRam<s8>(SA + next_addr) << 8;
+		s0 = readAicaRam<s8>(SA + CA) * 256;
+		s1 = readAicaRam<s8>(SA + next_addr) * 256;
 		break;
 
 	case ADPCM:
@@ -1310,8 +1303,6 @@ void ChannelEx::AegStep()
 template<EGState state>
 void ChannelEx::FegStep()
 {
-	if (!FEG.active)
-		return;
 	u32 delta;
 	u32 target;
 	switch(state)
@@ -1438,9 +1429,9 @@ static void staticinitialise()
 	for (std::size_t i = 1; i < std::size(volume_lut); i++)
 		volume_lut[i] = (s32)((1 << 15) / pow(2.0, (15 - i) / 2.0));
 
-	for (int i = 0; i < 256; i++)
+	for (int i = 0; i < 255; i++)
 		tl_lut[i] = (s32)((1 << 15) / pow(2.0, i / 16.0));
-	//tl entries 256 to 1023 are 0
+	// tl entries 255 to 1023 stay zero-initialized
 
 	for (int i = 0; i < 64; i++)
 	{
@@ -1660,7 +1651,7 @@ void serialize(Serializer& ser)
 
 		ser << channel.lfo.counter;
 		ser << channel.lfo.state;
-		ser << channel.enabled;
+		ser << channel.isEnabled();
 	}
 	beep.serialize(ser);
 	ser << cdda_sector;
@@ -1715,7 +1706,9 @@ void deserialize(Deserializer& deser)
 		deser >> channel.lfo.counter;
 		deser >> channel.lfo.state;
 		channel.UpdateLFO(true);
-		deser >> channel.enabled;
+		bool enabled;
+		deser >> enabled;
+		channel.setEnabled(enabled);
 		channel.quiet = false;
 	}
 	beep.deserialize(deser);
