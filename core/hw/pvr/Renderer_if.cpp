@@ -219,12 +219,18 @@ void renderTA(TA_context *ctx)
 		const auto start = WorkClock::now();
 		renderer->Process(ctx);
 		stats.prepareUs += elapsedUs(start);
-		if (screen && rc.draw.independent)
+		// A GPU-only RTT publishes its texture on this same GL worker before
+		// the next command can run. VRAM writeback must stay synchronous.
+		const bool gpuOnly = rc.isRTT && !config::RenderToTextureBuffer && !config::EmulateFramebuffer;
+		if ((screen || gpuOnly) && rc.draw.independent)
 		{
 			lifetime = std::move(owner);
-			++stats.async;
+			if (screen)
+				++stats.async;
+			else
+				++stats.asyncTextures;
 			worker.releaseInputs();
-			if (!target.reserved && rc.inputs.captured && renderer->DeferCommands(ctx))
+			if (screen && !target.reserved && rc.inputs.captured && renderer->DeferCommands(ctx))
 			{
 				lifetime.release(); // ownership transferred to the renderer
 				screens.pending = nextBase;

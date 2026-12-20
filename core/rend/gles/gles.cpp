@@ -1078,6 +1078,7 @@ void OpenGLRenderer::Process(TA_context* ctx)
 	draw.shadowScale = FPU_SHAD_SCALE.scale_factor;
 	draw.alphaRef = PT_ALPHA_REF;
 	draw.independent = false;
+	draw.gpuTarget = nullptr;
 	if (!ctx->rend.isRTT && !config::EmulateFramebuffer)
 	{
 		getPvrFramebufferSize(ctx->rend, draw.viewport.x, draw.viewport.y);
@@ -1118,10 +1119,27 @@ void OpenGLRenderer::Process(TA_context* ctx)
 	if (!ctx->rend.isRTT && ctx->rend.swapInterval > 0)
 		GraphicsContext::Instance()->setSwapInterval(ctx->rend.swapInterval);
 #ifdef LIBRETRO_FRAME_CLOCK
-	if (draw.independent && ta_capture_inputs(ctx))
-		return;
-#endif
+	if (ctx->rend.isRTT && !config::RenderToTextureBuffer && !config::EmulateFramebuffer
+			&& CanDeferScreen() && settings.platform.isConsole() && !custom_texture.enabled()
+			&& ctx->rend.fb_W_CTRL.fb_packmode <= 3)
+	{
+		getPvrFramebufferSize(ctx->rend, draw.viewport.x, draw.viewport.y);
+		draw.independent = draw.viewport.x <= 1024 && draw.viewport.y <= 1024;
+	}
+	if (!draw.independent || !ta_capture_inputs(ctx))
+		ta_parse(ctx, gl.prim_restart_fixed_supported || gl.prim_restart_supported);
+	if (ctx->rend.isRTT && draw.independent)
+	{
+		// Resolve sources before reserving the destination: a pass may read
+		// its own old texture. Remove the VRAM watch while SH4 is still idle.
+		// GL replaces the binding only after the draw, in submission order.
+		draw.gpuTarget = TexCache.getRTTexture(ctx->rend.fb_W_SOF1 & VRAM_MASK,
+				ctx->rend.fb_W_CTRL.fb_packmode, draw.viewport.x, draw.viewport.y);
+		draw.gpuTarget->unprotectVRam();
+	}
+#else
 	ta_parse(ctx, gl.prim_restart_fixed_supported || gl.prim_restart_supported);
+#endif
 }
 
 #ifdef LIBRETRO_FRAME_CLOCK

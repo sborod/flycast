@@ -94,7 +94,7 @@ void onRenderContextRecycle(TA_context *ctx)
 	if (ctx->rend.draw.independent)
 	{
 		checkGL();
-		if (!ctx->rend.draw.deferred)
+		if (!ctx->rend.draw.deferred && !ctx->rend.isRTT)
 			assert(slot == Slot::Reading); // accepted screen has been submitted
 		trace.emplace_back(Recycled, ctx->rend.fog_clamp_min.full);
 		++recycledGL;
@@ -202,9 +202,9 @@ struct TestRenderer final : Renderer
 		current = ctx;
 		if (ctx->getTADataBegin() != ctx->getTADataEnd())
 		{
-			// The textured strips exercise the asynchronous screen path.
+			// Textured strips opt into early release for private GL targets.
 			auto& rc = ctx->rend;
-			assert(!rc.isRTT && !deferred);
+			assert(!deferred || rc.isRTT);
 			rc.draw.independent = true;
 			assert(ta_capture_inputs(ctx));
 			assert(rc.inputs.textures.size() == 1 && rc.inputs.next == 0);
@@ -283,7 +283,13 @@ struct TestRenderer final : Renderer
 		const auto& rc = current->rend;
 		if (rc.isRTT || config::EmulateFramebuffer)
 		{
-			assert(slot != Slot::Reserved);
+			if (!rc.draw.independent)
+				assert(slot != Slot::Reserved);
+			else
+			{
+				assert(rc.isRTT && !config::RenderToTextureBuffer && !config::EmulateFramebuffer);
+				trace.emplace_back(Drawn, rc.fog_clamp_min.full);
+			}
 			if (rc.isRTT)
 				++rtt;
 			if (!rc.isRTT || config::RenderToTextureBuffer)
@@ -567,7 +573,7 @@ static void testDeferredCommands(TestRenderer& gpu)
 	assert(gpu.dropped == dropped + 1 && gpu.restored == restored + 1);
 	assert(gpu.base == 2 && gpu.patch == 3 && submissions == submitted + 1);
 
-	// RTT is synchronous, so it also provides a checkpoint that doesn't
+	// This RTT is synchronous, so it also provides a checkpoint that doesn't
 	// resolve the held screen. The patch must see both results.
 	startCaptured(4);
 	startRender(0x1000000, 0);
@@ -591,7 +597,7 @@ static void testDeferredCommands(TestRenderer& gpu)
 	assert(stats.screens == 5 && stats.async == 5 && stats.full == 3 && stats.omitted == 3);
 	assert(stats.textures == 1 && gpu.lookups == before + 5);
 
-	// Normal frontend stop drains a pending base once, without submitting it.
+	// Changing renderer options resolves a pending base once without submitting it.
 	startCaptured(6);
 	rend_worker_barrier();
 	rend_worker_barrier();
@@ -600,6 +606,32 @@ static void testDeferredCommands(TestRenderer& gpu)
 	expectTrace({{Captured, 6}, {Held, 6}, {Parsed, 6}, {Recycled, 6}});
 	assert(gpu.base == 6 && submissions == submitted + 2);
 	finishRead();
+}
+
+static void testGpuTexture(TestRenderer& gpu)
+{
+	auto worker = startWorker();
+	const auto before = gpu.rtt, reserved = reservations;
+	rend_take_work_stats();
+	std::promise<void> finish;
+	gpu.resume = finish.get_future();
+	prepareRender(0x1000000, 10);
+	Strip64{}.write(ta_tad);
+	dispatchRender(0);
+	expectTrace({{Captured, 10}});
+	assert(gpu.rtt == before && reservations == reserved);
+	// SH4 has returned. Overwrite the guest region array for a dependent
+	// screen; the previous draw still has its inputs and owns the worker.
+	prepareRender(0, 11);
+	finish.set_value();
+	dispatchRender(1);
+	expectTrace({{Parsed, 10}, {Drawn, 10}, {Recycled, 10}});
+	assert(gpu.sampled == before + 1 && reservations == reserved + 1);
+	finishRead();
+	const auto stats = rend_take_work_stats();
+	assert(stats.textures == 1 && stats.asyncTextures == 1 && !stats.async);
+	rend_worker_stop();
+	worker.join();
 }
 
 static void testInvalidateCommands(TestRenderer& gpu)
@@ -856,6 +888,7 @@ int main()
 	testCapturedInputs(gpu);
 	testStrip64AndRecovery(gpu);
 	testDeferredCommands(gpu);
+	testGpuTexture(gpu);
 	testInvalidateCommands(gpu);
 	tactx_Term();
 	renderer = nullptr;

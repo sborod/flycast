@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdarg>
 #include <cstdlib>
@@ -20,6 +21,9 @@ unsigned calls, polls, images, changes, shutdowns, avUpdates, samples;
 unsigned lastHash;
 double fps;
 bool reject;
+bool rally;
+std::uint64_t pcmHash = 14695981039346656037ULL;
+unsigned nonzeroSamples;
 void require(bool condition, const char *why)
 {
 	if (!condition)
@@ -111,9 +115,15 @@ void video(const void *p, unsigned w, unsigned h, size_t pitch)
 	changes += lastHash != hash;
 	lastHash = hash;
 }
-size_t audio(const int16_t *, size_t n)
+size_t audio(const int16_t *pcm, size_t n)
 {
 	checkThread();
+	// Fingerprint the actual stereo samples independently of packet boundaries.
+	for (size_t i = 0; i < 2 * n; ++i)
+	{
+		nonzeroSamples += pcm[i] != 0;
+		pcmHash = (pcmHash ^ std::uint16_t(pcm[i])) * 1099511628211ULL;
+	}
 	samples += n;
 	return n;
 }
@@ -121,7 +131,19 @@ void poll() { checkThread(); ++polls; }
 int16_t input(unsigned p, unsigned device, unsigned, unsigned id)
 {
 	checkThread();
-	return !p && device == RETRO_DEVICE_JOYPAD && id == RETRO_DEVICE_ID_JOYPAD_B && calls % 43 < 12;
+	if (p || device != RETRO_DEVICE_JOYPAD || id != RETRO_DEVICE_ID_JOYPAD_B)
+		return 0;
+	if (rally)
+	{
+		// Serve once, then let the point finish without skipping a replay.
+		return samples >= 44100 * 2 / 5 && samples < 44100 * 3 / 5;
+	}
+	return calls % 43 < 12;
+}
+void reportAudio()
+{
+	std::printf("PCM frames=%u nonzero=%u hash=%016llx\n", samples, nonzeroSamples,
+			static_cast<unsigned long long>(pcmHash));
 }
 unsigned step()
 {
@@ -144,6 +166,7 @@ int main(int argc, char **argv)
 		return 2;
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	reject = argc == 5 && std::strcmp(argv[4], "reject") == 0;
+	rally = argc == 5 && std::strcmp(argv[4], "rally") == 0;
 	owner = std::this_thread::get_id();
 	scratch = argv[1];
 	retro_set_environment(environment);
@@ -168,8 +191,20 @@ int main(int argc, char **argv)
 	const unsigned first = step();
 	require(avUpdates == 1, "missing AV update on load");
 	std::printf("first partial field %u\n", first);
+	if (rally)
+	{
+		for (int i = 1; i < 1800; ++i)
+			checkField(step());
+		require(images && changes, "no moving image");
+		reportAudio();
+		retro_unload_game();
+		retro_deinit();
+		std::printf("PASS calls=%u images=%u changes=%u\n", calls, images, changes);
+		return 0;
+	}
 	for (int i = 0; i < 150; ++i)
 		checkField(step());
+	reportAudio();
 	require(avUpdates == 1, "repeated rate negotiation");
 	require(images && changes, "no moving image");
 	std::this_thread::sleep_for(std::chrono::milliseconds(300));

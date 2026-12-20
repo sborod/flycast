@@ -282,16 +282,23 @@ void ReadRTTBuffer()
 		getPvrFramebufferSize(*gl.rendContext, wpo2, hpo2);
 		if (wpo2 <= 1024 && hpo2 <= 1024)
 		{
-			TextureCacheData *texture_data = TexCache.getRTTexture(tex_addr, fb_packmode, wpo2, hpo2);
 #ifdef LIBRETRO_FRAME_CLOCK
+			auto *texture_data = static_cast<TextureCacheData *>(gl.rendContext->draw.gpuTarget);
+			if (texture_data == nullptr)
+				texture_data = TexCache.getRTTexture(tex_addr, fb_packmode, wpo2, hpo2);
 			texture_data->detachRetained();
+#else
+			TextureCacheData *texture_data = TexCache.getRTTexture(tex_addr, fb_packmode, wpo2, hpo2);
 #endif
 			glcache.DeleteTextures(1, &texture_data->texID);
 			texture_data->texID = gl.rtt.framebuffer->detachTexture();
 			// not allocated by glTexStorage2D
 			texture_data->storage = {};
 			texture_data->dirty = 0;
-			texture_data->unprotectVRam();
+#ifdef LIBRETRO_FRAME_CLOCK
+			if (!gl.rendContext->draw.gpuTarget)
+#endif
+				texture_data->unprotectVRam();
 		}
 #ifdef LIBRETRO_FRAME_CLOCK
 		else

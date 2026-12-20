@@ -60,9 +60,9 @@ public:
 			// contribution is normalized over the same number of calls.
 			log(RETRO_LOG_INFO, "Flycast frame clock: collect=%.3fms dispatch=%.3fms omitted handoff=%.3fms per run\n",
 					work.collectUs / 1000. / calls, work.dispatchUs / 1000. / calls, work.omittedUs / 1000. / calls);
-			log(RETRO_LOG_INFO, "Flycast frame clock: screen=%u full=%u omitted=%u async=%u rtt=%u "
+			log(RETRO_LOG_INFO, "Flycast frame clock: screen=%u full=%u omitted=%u async=%u rtt=%u gpuOnly=%u "
 					"reserve=%.3fms process=%.3fms handoff=%.3fms per run\n",
-					work.screens, work.full, work.omitted, work.async, work.textures,
+					work.screens, work.full, work.omitted, work.async, work.textures, work.asyncTextures,
 					work.reserveUs / 1000. / calls, work.prepareUs / 1000. / calls, work.commandUs / 1000. / calls);
 			log(RETRO_LOG_INFO, "Flycast frame clock: %u calls, %u images, %llu cycles in %.6fs, SH4 %.2f%%, "
 					"PCM generated=%llu accepted=%llu dropped=%llu queued=%llu\n",

@@ -25,7 +25,7 @@ void rend_worker_fail();
 void rend_invalidate_screen();
 struct FrameWorkStats
 {
-	unsigned screens = 0, full = 0, omitted = 0, async = 0, textures = 0;
+	unsigned screens = 0, full = 0, omitted = 0, async = 0, textures = 0, asyncTextures = 0;
 	u64 reserveUs = 0, collectUs = 0, dispatchUs = 0, prepareUs = 0, commandUs = 0, omittedUs = 0;
 };
 FrameWorkStats rend_take_work_stats();

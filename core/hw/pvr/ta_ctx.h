@@ -274,6 +274,7 @@ struct rend_context
 		float shiftX, shiftY;
 		bool interlaced, vga, independent;
 		bool deferred;
+		BaseTextureCacheData *gpuTarget;
 	} draw{};
 	struct SceneInputs {
 		struct Texture {
