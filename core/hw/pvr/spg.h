@@ -10,6 +10,7 @@ void spg_Serialize(Serializer& ser);
 void spg_Deserialize(Deserializer& deser);
 
 void CalculateSync();
+u32 spg_FieldCycles();
 void read_lightgun_position(int x, int y);
 void scheduleRenderDone(TA_context *cntx);
 void rescheduleSPG();

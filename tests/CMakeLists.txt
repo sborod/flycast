@@ -14,6 +14,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         src/test_stubs.cpp
         src/serialize_test.cpp
         src/AicaArmTest.cpp
+        src/Arm64DynarecTest.cpp
         src/Sh4InterpreterTest.cpp
         src/SorterTest.cpp
         src/MmuTest.cpp
@@ -21,6 +22,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         src/IniFileTest.cpp
         src/hw/modem/v42Test.cpp
         src/hw/modem/v42bisTest.cpp
+        src/hw/pvr/RenderQueueTest.cpp
         src/hw/sh4/modules/TimerTest.cpp
         src/imgread/ChdTest.cpp
         src/imgread/CueTest.cpp

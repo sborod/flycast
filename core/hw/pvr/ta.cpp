@@ -2,6 +2,7 @@
 #include "ta_ctx.h"
 #include "hw/holly/holly_intc.h"
 #include "pvr_mem.h"
+#include <cstring>
 
 /*
 	Threaded TA Implementation
@@ -205,6 +206,11 @@ static const HollyInterruptID ListEndInterrupt[5]=
 };
 
 
+// List transitions can raise interrupts. Keep their call frame out of
+// the store queue write used for every 32 bytes of vertex data.
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
 static void DYNACALL ta_handle_cmd(u32 trans)
 {
 	Ta_Dma* dat=(Ta_Dma*)(ta_tad.thd_data-32);
@@ -540,17 +546,21 @@ static void DYNACALL ta_thd_data32_i(const simd256_t *data)
 
 	simd256_t* dst = (simd256_t*)ta_tad.thd_data;
 
-	// First byte is PCW
-	PCW pcw = *(const PCW*)data;
-	
+	PCW pcw;
+	std::memcpy(&pcw.full, data, sizeof(pcw.full));
+
 	// Copy the TA data
 	*dst = *data;
 
 	ta_tad.thd_data += 32;
 
-	//process TA state
-	u32 state_in = (ta_cur_state << 8) | (pcw.ParaType << 5) | ((pcw.obj_ctrl >> 2) & 31);
+	// A 32-byte polygon vertex always loops back to TAS_PLV32. Other
+	// states need the table: even an untyped second half may look like a vertex.
+	const u32 state = ta_cur_state;
+	if (likely(state == TAS_PLV32 && pcw.ParaType == ParamType_Vertex_Parameter))
+		return;
 
+	u32 state_in = (state << 8) | (pcw.ParaType << 5) | ((pcw.full >> 2) & 31);
 	u32 trans = ta_fsm[state_in];
 	ta_cur_state = (ta_state)trans;
 	bool must_handle = trans & 0xF0;

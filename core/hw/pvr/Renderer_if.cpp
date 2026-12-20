@@ -15,6 +15,21 @@
 #include <mutex>
 #include <deque>
 
+#ifdef LIBRETRO_FRAME_CLOCK
+#include "frame_worker.h"
+#include "pvr_mem.h"
+#include "ta.h"
+#include <bitset>
+#include <chrono>
+#include <memory>
+#include <utility>
+
+extern bool retro_reserve_screen(bool required);
+extern void retro_submit_screen();
+extern void retro_cancel_screen();
+extern u32 fskip;
+#endif
+
 #ifdef LIBRETRO
 void retro_rend_present();
 void retro_resize_renderer(int w, int h, float aspectRatio);
@@ -24,9 +39,12 @@ u32 FrameCount=1;
 
 Renderer* renderer;
 
-static cResetEvent renderEnd;
 u32 fb_w_cur = 1;
+#ifndef LIBRETRO_FRAME_CLOCK
+static cResetEvent renderEnd;
 static cResetEvent vramRollback;
+static bool pend_rend;
+#endif
 
 // direct framebuffer write detection
 static bool render_called = false;
@@ -34,12 +52,396 @@ u32 fb_watch_addr_start;
 u32 fb_watch_addr_end;
 bool fb_dirty;
 
-static bool pend_rend;
 static bool rendererEnabled = true;
+static u32 fbAddrHistory[2] { 1, 1 };
 
+#ifdef LIBRETRO_FRAME_CLOCK
+namespace {
+FrameWorker worker;
+FrameWorkStats stats;
+using WorkClock = std::chrono::steady_clock;
+u64 elapsedUs(WorkClock::time_point start)
+{
+	return std::chrono::duration_cast<std::chrono::microseconds>(WorkClock::now() - start).count();
+}
+
+// GLES keeps one scene color buffer across draws. A deferred screen has
+// not overwritten it: A -> deferred B -> patch A must still find A.
+struct ScreenBase
+{
+	u32 address = ~0u;
+	u32 width = 0, height = 0, stride = 0, format = 0;
+
+	bool matches(const rend_context& ctx) const
+	{
+		return address == ctx.fb_W_SOF1 && width == ctx.framebufferWidth
+				&& height == ctx.framebufferHeight && stride == ctx.fb_W_LINESTRIDE
+				&& format == ctx.fb_W_CTRL.fb_packmode;
+	}
+};
+
+struct ScreenHistory
+{
+	ScreenBase drawn, pending;
+	bool deferred = false;
+
+	void resolve(bool draw)
+	{
+		if (!deferred)
+			return;
+		const ScreenBase base = std::exchange(pending, {});
+		deferred = false;
+		draw = draw && base.address != ~0u;
+		renderer->ResolveScreen(draw);
+		if (draw)
+			drawn = base;
+	}
+} screens;
+
+// The producer can hold one raw replacement while the GL worker is busy.
+// With GPU-only RTT the texture destination is the sole changing entry.
+using SceneOwner = std::unique_ptr<TA_context, decltype(&tactx_Recycle)>;
+SceneOwner residentScene{nullptr, tactx_Recycle};
+struct CaptureWindow {
+	bool open = false;
+	BaseTextureCacheData *destination = nullptr;
+} captureWindow;
+
+void retainResidentOnGL()
+{
+	if (!residentScene)
+		return;
+	const auto& rc = residentScene->rend;
+	// A complete replacement captured during RTT supersedes the old base.
+	// Its bindings had to survive the pass. Release them on GL before
+	// pinning the new versions, including any overlapping destination.
+	screens.resolve(false);
+	if (!renderer->DeferCommands(residentScene.get()))
+		throw RendererException("Renderer rejected captured screen");
+	residentScene.release();
+	screens.pending = {rc.fb_W_SOF1, rc.framebufferWidth, rc.framebufferHeight,
+			rc.fb_W_LINESTRIDE, rc.fb_W_CTRL.fb_packmode};
+	screens.deferred = true;
+}
+
+// Only the frontend reserves. Transfer cancellation to GL as soon as the
+// command is claimed: a failed draw may itself need a fence. If the worker
+// stops before claiming, the frontend cancels the untouched reservation.
+struct ScreenReservation
+{
+	bool reserved = false;
+
+	~ScreenReservation()
+	{
+		if (reserved)
+			retro_cancel_screen();
+	}
+
+	void submit()
+	{
+		reserved = false;
+		retro_submit_screen();
+	}
+};
+
+void presentAfterTexture(SceneOwner owner, ScreenReservation& pending)
+{
+	// The draw cannot outlive its context, and cancellation returns the
+	// screen even if the texture pass throws before the draw is claimed.
+	struct Draw {
+		SceneOwner scene{nullptr, tactx_Recycle};
+		ScreenReservation screen;
+		float aspect;
+	};
+	auto draw = std::make_shared<Draw>();
+	draw->aspect = getOutputFramebufferAspectRatio();
+	draw->scene = std::move(owner);
+	draw->screen.reserved = std::exchange(pending.reserved, false);
+	++FrameCount;
+	worker.finishWithScreen([draw = std::move(draw)] {
+		auto& rc = draw->scene->rend;
+		screens.resolve(false); // captured complete replacement
+		retro_resize_renderer(rc.framebufferWidth, rc.framebufferHeight, draw->aspect);
+		renderer->FinishScene(draw->scene.get());
+		if (!renderer->Render())
+			throw RendererException("Framebuffer render failed after RTT");
+		screens.drawn = {rc.fb_W_SOF1, rc.framebufferWidth, rc.framebufferHeight,
+				rc.fb_W_LINESTRIDE, rc.fb_W_CTRL.fb_packmode};
+		draw->screen.submit();
+	});
+}
+
+bool fullScreen(const rend_context& ctx)
+{
+	// Require a complete, unscaled field and an opaque background covering
+	// the viewport. FillBGP sets depth=always, and ta_parse disables blending
+	// on the first opaque pass. Do not infer coverage from a clear request.
+	if (ctx.scaler_ctl.interlace || ctx.scaler_ctl.fieldselect || ctx.scaler_ctl.hscale
+			|| (ctx.scaler_ctl.vscalefactor != 1024 && ctx.scaler_ctl.vscalefactor != 1025)
+			|| ctx.fbClip.origin != glm::ivec2(0) || ctx.tileClip.origin != glm::ivec2(0)
+			|| ctx.tileClip.size != ctx.globClip || ctx.fbClip.size.x < ctx.globClip.x
+			|| ctx.fbClip.size.y < ctx.globClip.y || config::Widescreen)
+		return false;
+	const Vertex *v = ctx.verts.data();
+	for (int i = 0; i < 4; ++i)
+		if (!std::isfinite(v[i].x) || !std::isfinite(v[i].y) || !std::isfinite(v[i].z) || v[i].z <= 0)
+			return false;
+	if (!(v[0].x <= 0 && v[2].x <= 0 && v[1].x >= ctx.globClip.x && v[3].x >= ctx.globClip.x
+			&& v[0].y <= 0 && v[1].y <= 0 && v[2].y >= ctx.globClip.y && v[3].y >= ctx.globClip.y))
+		return false;
+
+	// setTileClipping only returns the bounding rectangle. A sparse region
+	// list, or repeated passes over the same tile, need not fill that box.
+	u32 addr, step;
+	getRegionTileAddrAndSize(addr, step);
+	std::bitset<64 * 16> covered;
+	const unsigned columns = ctx.globClip.x / 32, rows = ctx.globClip.y / 32;
+	for (int i = 0; i <= 3000; ++i, addr += step)
+	{
+		RegionArrayTile tile;
+		tile.full = pvr_read32p<u32>(addr);
+		if (tile.X >= columns || tile.Y >= rows)
+			return false;
+		covered.set(tile.Y * columns + tile.X);
+		if (tile.LastRegion)
+			return covered.count() == columns * rows;
+	}
+	return false;
+}
+
+void renderTA(TA_context *ctx)
+{
+	// Keep the full nextContext chain alive through Process and Render.
+	SceneOwner owner(ctx, tactx_Recycle);
+	rend_context& rc = ctx->rend;
+	const bool screen = !rc.isRTT && !config::EmulateFramebuffer;
+	if (!worker.running() || (screen && !rend_is_enabled()))
+		return;
+
+	setTileClipping(rc);
+	ScreenReservation pending;
+	bool complete = false;
+	if (screen)
+	{
+		complete = renderer->CanDeferScreen() && fullScreen(rc);
+		++stats.screens;
+		stats.full += complete;
+		const auto start = WorkClock::now();
+		pending.reserved = retro_reserve_screen(!complete);
+		stats.reserveUs += elapsedUs(start);
+		stats.omitted += !pending.reserved;
+		if (!pending.reserved && !complete)
+			return; // required reservation interrupted by frontend failure
+	}
+	else
+		stats.textures += rc.isRTT;
+	palette_update();
+
+	// Borrow memory from STARTRENDER until the last guest read. A screen
+	// with immutable draw state can then finish on GL while SH4 continues.
+	const auto sent = WorkClock::now();
+	const bool omitted = screen && !pending.reserved;
+	const auto window = std::exchange(captureWindow, {});
+	if (complete)
+		residentScene.reset();
+	// With the screen still busy we often arrive while the GL worker is
+	// finishing the previous draw. Scan the incoming list on SH4 in parallel.
+	const bool afterTexture = complete && pending.reserved && window.destination;
+	if ((omitted || afterTexture) && ta_collect_inputs(ctx) && window.open
+			&& renderer->CaptureResident(ctx, window.destination))
+	{
+		int w, h;
+		getScaledFramebufferSize(rc, w, h);
+		rc.framebufferWidth = w;
+		rc.framebufferHeight = h;
+		rc.clearFramebuffer = true;
+		if (afterTexture)
+		{
+			presentAfterTexture(std::move(owner), pending);
+			++stats.afterTexture;
+		}
+		else
+		{
+			residentScene = std::move(owner);
+			captureWindow = window;
+			++stats.resident;
+			++fskip;
+		}
+		const auto duration = elapsedUs(sent);
+		stats.collectUs += duration;
+		if (omitted)
+			stats.omittedUs += duration;
+		stats.commandUs += duration;
+		return;
+	}
+	const auto dispatch = WorkClock::now();
+	stats.collectUs += elapsedUs(sent);
+	worker.run([ctx, screen, complete, &pending, &owner, dispatch] {
+		stats.dispatchUs += elapsedUs(dispatch);
+		decltype(owner) lifetime(nullptr, tactx_Recycle);
+		auto& rc = ctx->rend;
+		ScreenReservation target{ std::exchange(pending.reserved, false) };
+		// Pin the old bindings before any RTT, cleanup or texture upload.
+		retainResidentOnGL();
+		int w, h;
+		getScaledFramebufferSize(rc, w, h);
+		rc.framebufferWidth = w;
+		rc.framebufferHeight = h;
+		if (screen)
+		{
+			screens.resolve(!complete && screens.pending.matches(rc));
+			rc.clearFramebuffer = complete || !screens.drawn.matches(rc);
+			if (target.reserved)
+				retro_resize_renderer(w, h, getOutputFramebufferAspectRatio());
+		}
+		if (screen && !target.reserved)
+			++fskip;
+		else
+			++FrameCount;
+		const ScreenBase nextBase { rc.fb_W_SOF1, rc.framebufferWidth,
+				rc.framebufferHeight, rc.fb_W_LINESTRIDE, rc.fb_W_CTRL.fb_packmode };
+		const auto start = WorkClock::now();
+		renderer->Process(ctx);
+		stats.prepareUs += elapsedUs(start);
+		// A GPU-only RTT publishes its texture on this same GL worker before
+		// the next command can run. VRAM writeback must stay synchronous.
+		const bool gpuOnly = rc.isRTT && !config::RenderToTextureBuffer && !config::EmulateFramebuffer;
+		if ((screen || gpuOnly) && rc.draw.independent)
+		{
+			lifetime = std::move(owner);
+			if (screen)
+				++stats.async;
+			else
+				++stats.asyncTextures;
+			if (screen && target.reserved)
+				captureWindow = {true, nullptr};
+			else if (gpuOnly && rc.draw.gpuTarget)
+				captureWindow = {true, rc.draw.gpuTarget};
+			worker.releaseInputs();
+			if (screen && !target.reserved && rc.inputs.captured && renderer->DeferCommands(ctx))
+			{
+				lifetime.release(); // ownership transferred to the renderer
+				screens.pending = nextBase;
+				screens.deferred = true;
+				return;
+			}
+			renderer->FinishScene(ctx);
+		}
+		if (screen && !target.reserved)
+		{
+			// A later complete screen supersedes this one without a draw.
+			// A partial update may still consume it, even across intervening RTT.
+			renderer->DeferScreen();
+			screens.pending = nextBase;
+			screens.deferred = true;
+			return;
+		}
+		const bool rendered = renderer->Render();
+		if (!rc.isRTT && !rendered)
+			throw RendererException("Framebuffer render failed");
+		if (screen)
+		{
+			screens.drawn = nextBase;
+			target.submit();
+		}
+	});
+	const auto duration = elapsedUs(sent);
+	stats.commandUs += duration;
+	if (omitted)
+		stats.omittedUs += duration;
+}
+
+void renderScanout(const FramebufferInfo& info)
+{
+	ScreenReservation pending;
+	// A direct VRAM write may have no further dirty event. Preserve it and
+	// field changes; progressive full-FB emulation scans again every VBlank.
+	if (!worker.running())
+		return;
+	pending.reserved = retro_reserve_screen(!config::EmulateFramebuffer || info.spg_control.interlace);
+	if (!pending.reserved)
+		return;
+	worker.run([&] {
+		ScreenReservation target{ std::exchange(pending.reserved, false) };
+		captureWindow = {};
+		residentScene.reset();
+		screens.resolve(false);
+		screens = {};
+		int w, h;
+		getDCFramebufferReadSize(info, w, h);
+		retro_resize_renderer(w, h, getDCFramebufferAspectRatio());
+		renderer->RenderFramebuffer(info);
+		target.submit();
+	});
+}
+} // namespace
+
+bool rend_worker_step()
+{
+	return worker.step();
+}
+
+FrameWorkStats rend_take_work_stats()
+{
+	// All writes by the worker happen before releasing guest inputs.
+	return std::exchange(stats, {});
+}
+
+void rend_worker_wait()
+{
+	// A snapshot must not turn a pending screen into the current color
+	// buffer. A later patch may still target the previously drawn base.
+	worker.barrier();
+}
+
+void rend_worker_barrier()
+{
+	rend_worker_wait();
+	captureWindow = {};
+	if (residentScene || screens.deferred)
+		// Before changing renderer options, finish the private color buffer
+		// using the old settings. This never writes the DMA-BUF.
+		worker.run([] {
+			retainResidentOnGL();
+			screens.resolve(true);
+		});
+}
+
+void rend_worker_stop()
+{
+	worker.stop();
+}
+
+void rend_worker_fail()
+{
+	worker.stop();
+}
+
+void rend_worker_reset()
+{
+	// Any retained GL resources from an interrupted session must still be
+	// released on GL (without drawing) before the next screen or barrier.
+	rend_invalidate_screen();
+	worker.reset();
+}
+
+void rend_invalidate_screen()
+{
+	worker.barrier();
+	captureWindow = {};
+	residentScene.reset();
+	screens.drawn = {};
+	screens.pending = {};
+}
+
+bool rend_single_frame(const bool&)
+{
+	// GL is driven exclusively by rend_worker_step().
+	return false;
+}
+#else
 static bool presented;
 static bool vblankSeen;
-static u32 fbAddrHistory[2] { 1, 1 };
 
 class PvrMessageQueue
 {
@@ -418,6 +820,7 @@ private:
 	int rendersFullSpeed;
 };
 static SwapIntervalDetector swapIntervalDetector;
+#endif
 
 
 Renderer* rend_GLES2();
@@ -501,6 +904,11 @@ void rend_term_renderer()
 	if (renderer != nullptr)
 	{
 		renderer->Term();
+#ifdef LIBRETRO_FRAME_CLOCK
+		residentScene.reset();
+		captureWindow = {};
+		screens = {};
+#endif
 		delete renderer;
 		renderer = nullptr;
 	}
@@ -508,22 +916,35 @@ void rend_term_renderer()
 
 void rend_reset()
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	rend_invalidate_screen();
+	fb_dirty = false;
+#else
 	FinishRender(DequeueRender());
+#endif
 	render_called = false;
+#ifndef LIBRETRO_FRAME_CLOCK
 	pend_rend = false;
+#endif
 	FrameCount = 1;
 	fb_w_cur = 1;
+#ifndef LIBRETRO_FRAME_CLOCK
 	pvrQueue.reset();
+#endif
 	rendererEnabled = true;
 	fbAddrHistory[0] = 1;
 	fbAddrHistory[1] = 1;
+#ifndef LIBRETRO_FRAME_CLOCK
 	swapIntervalDetector.reset();
+#endif
 }
 
 void rend_start_render()
 {
+#ifndef LIBRETRO_FRAME_CLOCK
 	render_called = true;
 	pend_rend = false;
+#endif
 
 	TA_context *ctx = nullptr;
 	u32 addresses[MAX_PASSES];
@@ -572,7 +993,19 @@ void rend_start_render()
 	ctx->rend.fog_clamp_min = FOG_CLAMP_MIN;
 	ctx->rend.fog_clamp_max = FOG_CLAMP_MAX;
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	// No swap-interval detector: VBlank is driven by the frontend. The
+	// legacy address history is used only for the separate VRAM write FBO.
+	ctx->rend.swapInterval = 0;
 	if (!ctx->rend.isRTT)
+	{
+		render_called = true;
+		ggpo::endOfFrame();
+	}
+	if (!ctx->rend.isRTT && config::EmulateFramebuffer)
+#else
+	if (!ctx->rend.isRTT)
+#endif
 	{
 		if (FB_W_SOF1 != fbAddrHistory[0] && FB_W_SOF1 != fbAddrHistory[1])
 		{
@@ -583,6 +1016,10 @@ void rend_start_render()
 		else {
 			ctx->rend.clearFramebuffer = false;
 		}
+#ifdef LIBRETRO_FRAME_CLOCK
+	}
+	renderTA(ctx);
+#else
 		ggpo::endOfFrame();
 		swapIntervalDetector.render();
 		if (!config::EmulateFramebuffer)
@@ -599,6 +1036,7 @@ void rend_start_render()
 		if (!config::DelayFrameSwapping && !ctx->rend.isRTT && !config::EmulateFramebuffer)
 			pvrQueue.enqueue(PvrMessageQueue::Present);
 	}
+#endif
 }
 
 int rend_end_render(int tag, int cycles, int jitter, void *arg)
@@ -615,8 +1053,10 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg)
 		asic_RaiseInterrupt(holly_RENDER_DONE_isp);
 		asic_RaiseInterrupt(holly_RENDER_DONE_vd);
 	}
+#ifndef LIBRETRO_FRAME_CLOCK
 	if (pend_rend && config::ThreadedRendering)
 		renderEnd.Wait();
+#endif
 
 	return 0;
 }
@@ -630,8 +1070,12 @@ void rend_vblank()
 		{
 			FramebufferInfo fbInfo;
 			fbInfo.update();
+#ifdef LIBRETRO_FRAME_CLOCK
+			renderScanout(fbInfo);
+#else
 			pvrQueue.enqueue(PvrMessageQueue::RenderFramebuffer, fbInfo);
 			pvrQueue.enqueue(PvrMessageQueue::Present);
+#endif
 			if (!config::EmulateFramebuffer)
 				DEBUG_LOG(PVR, "Direct framebuffer write detected");
 		}
@@ -640,10 +1084,12 @@ void rend_vblank()
 	render_called = false;
 	check_framebuffer_write();
 	emu.vblank();
+#ifndef LIBRETRO_FRAME_CLOCK
 	swapIntervalDetector.vblank();
 	if (config::VblankPacing && config::ThreadedRendering)
 		// Only one can be queued, so the emu thread waits here for the frontend
 		pvrQueue.enqueue(PvrMessageQueue::VBlank);
+#endif
 }
 
 void check_framebuffer_write()
@@ -655,6 +1101,7 @@ void check_framebuffer_write()
 
 void rend_cancel_emu_wait()
 {
+#ifndef LIBRETRO_FRAME_CLOCK
 	if (config::ThreadedRendering)
 	{
 		FinishRender(NULL);
@@ -665,6 +1112,7 @@ void rend_cancel_emu_wait()
 		// from a thread different from the UI one
 		pvrQueue.enqueue(PvrMessageQueue::Stop);
 	}
+#endif
 }
 
 void rend_set_fb_write_addr(u32 fb_w_sof1)
@@ -677,24 +1125,34 @@ void rend_set_fb_write_addr(u32 fb_w_sof1)
 
 void rend_swap_frame(u32 fb_r_sof)
 {
+#ifndef LIBRETRO_FRAME_CLOCK
 	if (!config::EmulateFramebuffer && fb_r_sof == fb_w_cur && rend_is_enabled())
 		pvrQueue.enqueue(PvrMessageQueue::Present);
+#endif
 }
 
 void rend_disable_rollback()
 {
+#ifndef LIBRETRO_FRAME_CLOCK
 	vramRollback.Reset();
+#endif
 }
 
 void rend_allow_rollback()
 {
+#ifndef LIBRETRO_FRAME_CLOCK
 	vramRollback.Set();
+#endif
 }
 
 void rend_start_rollback()
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	rend_worker_wait();
+#else
 	if (config::ThreadedRendering)
 		vramRollback.Wait();
+#endif
 }
 
 void rend_enable_renderer(bool enabled) {
@@ -723,7 +1181,11 @@ void rend_deserialize(Deserializer& deser)
 		deser >> fb_watch_addr_start;
 		deser >> fb_watch_addr_end;
 	}
+#ifdef LIBRETRO_FRAME_CLOCK
+	rend_invalidate_screen();
+#else
 	pend_rend = false;
+#endif
 	fbAddrHistory[0] = 1;
 	fbAddrHistory[1] = 1;
 }

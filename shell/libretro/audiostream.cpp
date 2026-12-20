@@ -15,13 +15,13 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "types.h"
-#include "cfg/option.h"
 #include "audio/audiostream.h"
-#include "emulator.h"
+#include "retro_audio.h"
 
 #include <libretro.h>
 
-#include <vector>
+#include <algorithm>
+#include <array>
 #include <mutex>
 
 /* Detect output refresh rate changes by monitoring
@@ -51,91 +51,79 @@ static float audio_samples_per_frame_avg;
 static unsigned vsync_swap_interval_last;
 static unsigned vsync_swap_interval_conter;
 
+// Keep at most ten 25 Hz video frames (400 ms). All indices count stereo frames.
+static constexpr size_t audio_capacity = (44100 / 25) * 10;
 static std::mutex audio_buffer_mutex;
-static std::vector<int16_t> audio_buffer;
-static size_t audio_buffer_idx;
-static size_t audio_batch_frames_max;
-static bool drop_samples = true;
+static std::array<int16_t, audio_capacity * 2> audio_buffer;
+static size_t write_pos;
+static size_t buffered_frames;
+static bool audio_active;
+static uint64_t audio_generation;
+static uint64_t generated_at_upload;
+static RetroAudioStats stats;
 
-static int16_t *audio_out_buffer = nullptr;
-
-void retro_audio_init(void)
+static void reset_buffer()
 {
-	const std::lock_guard<std::mutex> lock(audio_buffer_mutex);
-
-	/* Worst case is 25 fps content with an audio sample rate
-	 * of 44.1 kHz -> 1764 stereo samples
-	 * But flycast can stop rendering for arbitrary lengths of
-	 * time, leading to multiple 'frames' worth of audio being
-	 * uploaded in retro_run(). We therefore require some leniency,
-	 * but must limit the total number of samples that can be
-	 * uploaded since the libretro frontend can 'hang' if too
-	 * many samples are sent during a single call of retro_run().
-	 * We therefore (arbitrarily) choose to allow up to 10 frames
-	 * worth of 'worst case' stereo samples... */
-	size_t audio_buffer_size = (44100 / 25) * 2 * 10;
-
-	audio_buffer.resize(audio_buffer_size);
-	audio_buffer_idx = 0;
-	audio_batch_frames_max = std::numeric_limits<size_t>::max();
-
-	audio_out_buffer = (int16_t*)malloc(audio_buffer_size * sizeof(int16_t));
-
-	drop_samples = false;
+	++audio_generation;
+	stats.flushed += stats.queued();
+	write_pos = 0;
+	buffered_frames = 0;
+	generated_at_upload = stats.generated;
 
 	audio_samples_per_frame_avg = 0.0f;
 	vsync_swap_interval_last = 1;
 	vsync_swap_interval_conter = 0;
+}
+
+void retro_audio_init(void)
+{
+	const std::lock_guard<std::mutex> lock(audio_buffer_mutex);
+	stats = {};
+	reset_buffer();
+	audio_active = true;
 }
 
 void retro_audio_deinit(void)
 {
 	const std::lock_guard<std::mutex> lock(audio_buffer_mutex);
-
-	audio_buffer.clear();
-	audio_buffer_idx = 0;
-
-	if (audio_out_buffer != nullptr)
-		free(audio_out_buffer);
-
-	audio_out_buffer = nullptr;
-
-	drop_samples = true;
-
-	audio_samples_per_frame_avg = 0.0f;
-	vsync_swap_interval_last = 1;
-	vsync_swap_interval_conter = 0;
+	audio_active = false;
+	reset_buffer();
 }
 
 void retro_audio_flush_buffer(void)
 {
 	const std::lock_guard<std::mutex> lock(audio_buffer_mutex);
-	audio_buffer_idx = 0;
+	reset_buffer();
+}
 
-	/* We are manually 'resetting' the audio buffer
-	 * -> any 'drop samples' lock can be released */
-	drop_samples = false;
+RetroAudioStats retro_audio_stats()
+{
+	const std::lock_guard<std::mutex> lock(audio_buffer_mutex);
+	return stats;
 }
 
 void retro_audio_upload(void)
 {
-	audio_buffer_mutex.lock();
+	std::unique_lock<std::mutex> lock(audio_buffer_mutex);
+	if (buffered_frames == 0)
+		return;
 
-	for (size_t i = 0; i < audio_buffer_idx; i++)
-		audio_out_buffer[i] = audio_buffer[i];
+	// Only the frontend uploads. Snapshot once so WriteSample can run while
+	// the frontend consumes the batch, even in threaded rendering modes.
+	static std::array<int16_t, audio_capacity * 2> output;
+	const uint64_t generation = audio_generation;
+	const size_t count = buffered_frames;
+	const size_t start = (write_pos + audio_capacity - count) % audio_capacity;
+	const size_t first = std::min(count, audio_capacity - start);
+	std::copy_n(audio_buffer.data() + start * 2, first * 2, output.data());
+	std::copy_n(audio_buffer.data(), (count - first) * 2, output.data() + first * 2);
+	buffered_frames = 0;
 
-	size_t num_frames = audio_buffer_idx >> 1;
-	audio_buffer_idx = 0;
-
-	/* Uploading audio 'resets' the audio buffer
-	 * -> any 'drop samples' lock can be released */
-	drop_samples = false;
-
-	audio_buffer_mutex.unlock();
-
-	/* Attempt to detect changes in output refresh rate */
+	// Retries of unaccepted frames must not change the refresh rate estimate.
+	const uint64_t num_frames = stats.generated - generated_at_upload;
+	generated_at_upload = stats.generated;
 	if (libretro_detect_vsync_swap_interval &&
-	    (num_frames > 0))
+	    num_frames > 0 && libretro_expected_audio_samples_per_run > 0)
 	{
 		/* Simple running average (leaky-integrator) */
 		audio_samples_per_frame_avg = ((1.0f / (float)VSYNC_SWAP_INTERVAL_FRAMES) * (float)num_frames) +
@@ -181,9 +169,13 @@ void retro_audio_upload(void)
 				vsync_swap_interval_conter = 0;
 
 				/* Notify frontend */
+				lock.unlock();
 				retro_system_av_info avinfo;
 				setAVInfo(avinfo);
 				environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &avinfo);
+				lock.lock();
+				if (generation != audio_generation)
+					return;
 			}
 
 			vsync_swap_interval_last = swap_integer;
@@ -192,43 +184,49 @@ void retro_audio_upload(void)
 			vsync_swap_interval_conter = 0;
 	}
 
-	int16_t *audio_out_buffer_ptr = audio_out_buffer;
-	while (num_frames > 0)
+	size_t remaining = count;
+	while (remaining > 0 && audio_batch_cb != nullptr)
 	{
-		size_t frames_to_write = (num_frames > audio_batch_frames_max) ?
-				audio_batch_frames_max : num_frames;
-		size_t frames_written = audio_batch_cb(audio_out_buffer_ptr,
-				frames_to_write);
-
-		if ((frames_written < frames_to_write) &&
-			 (frames_written > 0))
-			audio_batch_frames_max = frames_written;
-
-		num_frames -= frames_to_write;
-		audio_out_buffer_ptr += frames_to_write << 1;
+		lock.unlock();
+		const size_t written = audio_batch_cb(output.data() + (count - remaining) * 2, remaining);
+		lock.lock();
+		if (generation != audio_generation)
+			return; // A flush invalidated this batch during the callback.
+		if (written == 0)
+		{
+			++stats.zeroWrites;
+			break;
+		}
+		if (written < remaining)
+			++stats.shortWrites;
+		const size_t accepted = std::min(written, remaining);
+		stats.accepted += accepted;
+		remaining -= accepted;
 	}
+
+	// The unconsumed suffix still precedes newly written frames in the ring.
+	// If the producer wrapped during the callback, keep the newest frames.
+	const size_t retained = std::min(remaining, audio_capacity - buffered_frames);
+	buffered_frames += retained;
+	stats.dropped += remaining - retained;
 }
 
 void WriteSample(s16 r, s16 l)
 {
 	const std::lock_guard<std::mutex> lock(audio_buffer_mutex);
 
-	if (drop_samples)
+	if (!audio_active)
 		return;
 
-	if (audio_buffer.size() < audio_buffer_idx + 2)
-	{
-		/* Audio buffer overflow...
-		 * > Drop any existing samples
-		 * > Drop any future samples until the next
-		 *   call of retro_audio_upload() */
-		audio_buffer_idx = 0;
-		drop_samples = true;
-		return;
-	}
+	audio_buffer[write_pos * 2] = l;
+	audio_buffer[write_pos * 2 + 1] = r;
+	write_pos = (write_pos + 1) % audio_capacity;
+	++stats.generated;
 
-	audio_buffer[audio_buffer_idx++] = l;
-	audio_buffer[audio_buffer_idx++] = r;
+	if (buffered_frames == audio_capacity)
+		++stats.dropped; // Overwrite exactly one oldest stereo frame.
+	else
+		++buffered_frames;
 }
 
 void InitAudio()

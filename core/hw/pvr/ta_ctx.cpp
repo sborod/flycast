@@ -5,16 +5,19 @@
 #include "serialize.h"
 #include "stdclass.h"
 
+#include <condition_variable>
 #include <mutex>
 #include <vector>
 
+#ifndef LIBRETRO_FRAME_CLOCK
 extern u32 fskip;
 static int RenderCount;
+static void tactx_Recycle(TA_context* ctx);
+#endif
 
 TA_context* ta_ctx;
 tad_context ta_tad;
 
-static void tactx_Recycle(TA_context* ctx);
 static TA_context *tactx_Find(u32 addr, bool allocnew = false);
 
 void SetCurrentTARC(u32 addr)
@@ -43,13 +46,19 @@ void SetCurrentTARC(u32 addr)
 	}
 }
 
+#ifndef LIBRETRO_FRAME_CLOCK
 static TA_context* rqueue;
-static cResetEvent frame_finished;
+// Completion can race with the next submission. Always check the slot under
+// the same lock, even when the previous frame has already notified us.
+static std::mutex queueMutex;
+static std::condition_variable frameFinished;
+static bool waitCancelled;
 
 bool QueueRender(TA_context* ctx)
 {
 	verify(ctx != 0);
 	
+	std::unique_lock<std::mutex> lock(queueMutex);
 	bool skipFrame = !rend_is_enabled();
 	if (!skipFrame)
 	{
@@ -58,14 +67,18 @@ bool QueueRender(TA_context* ctx)
 			skipFrame = true;
 		else if (config::ThreadedRendering && rqueue != nullptr
 				&& (config::AutoSkipFrame == 0 || (config::AutoSkipFrame == 1 && SH4FastEnough)))
+		{
 			// The previous render hasn't completed yet so we wait.
 			// If autoskipframe is enabled (normal level), we only do so if the CPU is running
 			// fast enough over the last frames
-			frame_finished.Wait();
+			frameFinished.wait(lock, [] { return rqueue == nullptr || waitCancelled; });
+			waitCancelled = false;
+		}
 	}
 
 	if (skipFrame || rqueue)
 	{
+		lock.unlock();
 		tactx_Recycle(ctx);
 		if (rend_is_enabled())
 			fskip++;
@@ -73,7 +86,7 @@ bool QueueRender(TA_context* ctx)
 	}
 	// disable net rollbacks until the render thread has processed the frame
 	rend_disable_rollback();
-	frame_finished.Reset();
+	waitCancelled = false;
 	verify(rqueue == nullptr);
 	rqueue = ctx;
 
@@ -83,6 +96,7 @@ bool QueueRender(TA_context* ctx)
 
 TA_context* DequeueRender()
 {
+	std::lock_guard<std::mutex> lock(queueMutex);
 	if (rqueue != nullptr)
 		FrameCount++;
 
@@ -91,14 +105,22 @@ TA_context* DequeueRender()
 
 void FinishRender(TA_context* ctx)
 {
-	if (ctx != nullptr)
 	{
-		verify(rqueue == ctx);
-		rqueue = nullptr;
-		tactx_Recycle(ctx);
+		std::lock_guard<std::mutex> lock(queueMutex);
+		if (ctx != nullptr)
+		{
+			verify(rqueue == ctx);
+			rqueue = nullptr;
+		}
+		else
+			// rend_cancel_emu_wait must also release a producer waiting on a busy queue.
+			waitCancelled = true;
 	}
-	frame_finished.Set();
+	frameFinished.notify_one();
+	if (ctx != nullptr)
+		tactx_Recycle(ctx);
 }
+#endif
 
 static std::mutex mtx_pool;
 using Lock = std::lock_guard<std::mutex>;
@@ -124,8 +146,15 @@ TA_context *tactx_Alloc()
 	return ctx;
 }
 
-static void tactx_Recycle(TA_context* ctx)
+#ifndef LIBRETRO_FRAME_CLOCK
+static
+#endif
+void tactx_Recycle(TA_context* ctx)
 {
+#ifdef FLYCAST_TEST_FILES
+	extern void onRenderContextRecycle(TA_context *);
+	onRenderContextRecycle(ctx);
+#endif
 	if (ctx->nextContext != nullptr)
 		tactx_Recycle(ctx->nextContext);
 	Lock _(mtx_pool);
@@ -193,6 +222,10 @@ TA_context *tactx_Pop(u32 addr)
 
 void tactx_Term()
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	// A soft PVR reset also ends the lifetime of the old screen base.
+	rend_invalidate_screen();
+#endif
 	if (ta_ctx != nullptr)
 		SetCurrentTARC(TACTX_NONE);
 
@@ -239,7 +272,7 @@ static void deserializeContext(Deserializer& deser, TA_context **pctx)
 	}
 	u32 size;
 	deser >> size;
-	if (size > TA_DATA_SIZE)
+	if (size > TA_DATA_SIZE || (!settings.platform.isNaomi2() && size % sizeof(Ta_Dma)))
 		throw Deserializer::Exception("Invalid TA context size");
 	*pctx = tactx_Find(address, true);
 	tad_context& tad = (*pctx)->tad;

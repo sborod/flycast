@@ -312,6 +312,15 @@ void CustomTexture::loadCustomTextureAsync(BaseTextureCacheData *texture_data)
 	});
 }
 
+#ifdef LIBRETRO_FRAME_CLOCK
+void CustomTexture::waitForPendingLoads()
+{
+	// A FIFO marker runs after the active job and all previously queued loads.
+	if (loaderThread)
+		loaderThread->runFuture([] {}).get();
+}
+#endif
+
 void CustomTexture::dumpTexture(BaseTextureCacheData* texture, int w, int h, void *src_buffer)
 {
 	if (!config::DumpTextures)

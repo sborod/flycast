@@ -12,6 +12,9 @@
 #endif
 
 #include <unordered_map>
+#ifdef LIBRETRO_FRAME_CLOCK
+#include <optional>
+#endif
 #include <glm/glm.hpp>
 
 #ifndef GL_TEXTURE_MAX_ANISOTROPY
@@ -463,9 +466,42 @@ public:
 	void UploadToGPU(int width, int height, const u8 *temp_tex_buffer, bool mipmapped, bool mipmapsIncluded = false) override;
 	bool Delete() override;
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	// A deferred screen pins the cache entry and the GL name it sampled.
+	// An intervening upload/RTT can replace the live name without changing
+	// that screen. Only the GL worker accesses these bindings.
+	struct Binding {
+		GLuint texID;
+		u16 width, height;
+		bool gpuPalette, mipmapped;
+		bool IsMipmapped() const { return mipmapped; }
+	};
+	Binding binding(bool deferred)
+	{
+		if (deferred)
+			return *retained;
+		return { texID, width, height, gpuPalette, IsMipmapped() };
+	}
+	void retain() { retained = binding(false); }
+	void detachRetained()
+	{
+		if (retained && texID == retained->texID)
+			texID = 0;
+	}
+	void release()
+	{
+		if (retained && texID != retained->texID)
+			glcache.DeleteTextures(1, &retained->texID);
+		retained.reset();
+	}
+#endif
+
 	static void setUploadToGPUFlavor();
 
 private:
+#ifdef LIBRETRO_FRAME_CLOCK
+	std::optional<Binding> retained;
+#endif
 	void UploadToGPUGl2(int width, int height, const u8 *temp_tex_buffer, bool mipmapped, bool mipmapsIncluded);
 	void UploadToGPUGl4(int width, int height, const u8 *temp_tex_buffer, bool mipmapped, bool mipmapsIncluded);
 
@@ -475,6 +511,25 @@ private:
 class GlTextureCache final : public BaseTextureCache<TextureCacheData>
 {
 public:
+#ifdef LIBRETRO_FRAME_CLOCK
+	// No insertion, StrideSel mutation, GL work or custom image handling.
+	// Only legal between input release and the next Process.
+	TextureCacheData *resident(TSP tsp, TCW tcw, BaseTextureCacheData *destination)
+	{
+		const auto it = cache.find(textureKey(tsp, tcw, 0));
+		if (it == cache.end())
+			return nullptr;
+		// GL will publish this binding before it can consume the new scene.
+		// Capture its stable node address without touching texID or dirty.
+		if (&it->second == destination)
+			return &it->second;
+		if (it->second.NeedsUpdate() || !it->second.texID)
+			return nullptr;
+		if (!it->second.IsPaletted() && it->second.tcw.StrideSel != tcw.StrideSel)
+			return nullptr;
+		return &it->second;
+	}
+#endif
 	void Cleanup()
 	{
 		if (!texturesToDelete.empty())
@@ -504,6 +559,14 @@ struct OpenGLRenderer : Renderer
 	bool Render() override;
 
 	void RenderFramebuffer(const FramebufferInfo& info) override;
+#ifdef LIBRETRO_FRAME_CLOCK
+	bool CanDeferScreen() const override { return config::RendererType == RenderType::OpenGL; }
+	bool CaptureResident(TA_context *ctx, BaseTextureCacheData *destination) override;
+	void FinishScene(TA_context *ctx) override;
+	bool DeferCommands(TA_context *ctx) noexcept override;
+	void DeferScreen() override;
+	void ResolveScreen(bool draw) override;
+#endif
 
 	bool RenderLastFrame() override
 	{
@@ -555,6 +618,13 @@ protected:
 	void drawOSD();
 
 private:
+#ifdef LIBRETRO_FRAME_CLOCK
+	rend_context deferred{};
+	std::unique_ptr<TA_context, decltype(&tactx_Recycle)> deferredCommands{nullptr, tactx_Recycle};
+	GLuint retainedFog = 0, retainedPalette = 0;
+	void captureDrawState(TA_context *ctx);
+	void releaseDeferred(rend_context& scene);
+#endif
 	bool renderFrame(int width, int height);
 
 protected:

@@ -13,6 +13,24 @@ void rend_start_render();
 int rend_end_render(int tag, int cycles, int jitter, void *arg);
 void rend_cancel_emu_wait();
 bool rend_single_frame(const bool& enabled);
+#ifdef LIBRETRO_FRAME_CLOCK
+// reset before starting GL, step on GL only, barrier on the SH4 thread.
+// The frontend drains the screen fence/reader separately before re-use.
+bool rend_worker_step();
+void rend_worker_wait();
+void rend_worker_barrier();
+void rend_worker_stop();
+void rend_worker_reset();
+void rend_worker_fail();
+void rend_invalidate_screen();
+struct FrameWorkStats
+{
+	unsigned screens = 0, full = 0, omitted = 0, async = 0, textures = 0, asyncTextures = 0, resident = 0;
+	unsigned afterTexture = 0;
+	u64 reserveUs = 0, collectUs = 0, dispatchUs = 0, prepareUs = 0, commandUs = 0, omittedUs = 0;
+};
+FrameWorkStats rend_take_work_stats();
+#endif
 void rend_swap_frame(u32 fb_r_sof1);
 void rend_set_fb_write_addr(u32 fb_w_sof1);
 void rend_reset();
@@ -67,6 +85,20 @@ struct Renderer
 	virtual void Process(TA_context *ctx) = 0;
 	virtual bool Render() = 0;
 	virtual void RenderFramebuffer(const FramebufferInfo& info) = 0;
+#ifdef LIBRETRO_FRAME_CLOCK
+	// A busy screen can still be the base of a later partial draw. Keep
+	// its parsed scene until it is overwritten or needed by that draw.
+	virtual bool CanDeferScreen() const { return false; }
+	// Producer only. GL is sampling the cache, with at most one pending
+	// texture destination. Its binding must not be read until GL is idle.
+	virtual bool CaptureResident(TA_context *, BaseTextureCacheData *) { return false; }
+	virtual void FinishScene(TA_context *) {}
+	// On success the renderer owns the context until ResolveScreen (including
+	// discard). On rejection or exception the caller still owns it.
+	virtual bool DeferCommands(TA_context *) { return false; }
+	virtual void DeferScreen() {}
+	virtual void ResolveScreen(bool draw) {}
+#endif
 	virtual bool RenderLastFrame() { return false; }
 	// Get the last rendered frame pixel data in RGB format
 	// The returned image is rotated and scaled (upward orientation and square pixels)

@@ -84,7 +84,7 @@ public:
 	TCW tcw;
 
 	// Decoded/filtered texture format
-	TextureType tex_type;
+	TextureType tex_type{}; // GPU-only RTT entries need not pass through Update().
 	u32 startAddress;	// texture data start address in vram
 
 	u32 dirty;			// frame number at which texture was overwritten
@@ -181,15 +181,20 @@ public:
 template<typename Texture>
 class BaseTextureCache
 {
-public:
-	Texture *getTextureCacheData(TSP tsp, TCW tcw, int area)
+protected:
+	u64 textureKey(TSP tsp, TCW tcw, int area) const
 	{
-		u64 key = tsp.full & TSPTextureCacheMask.full;
+		u64 key = tsp.full & 0x3fu; // TexU and TexV
+		// Exclude all six palette selector bits for GPU indices. In the
+		// non-paletted TCW four of those bits are unnamed padding.
+		constexpr u32 paletteBits = 0x3fu << 21;
+		constexpr u32 scanOrder = 1u << 26;
 		if (tcw.PixelFmt == PixelPal4 || tcw.PixelFmt == PixelPal8)
 		{
 			if (BaseTextureCacheData::IsGpuHandledPaletted(tsp, tcw, area))
-				// texaddr, pixelfmt, VQ, MipMap
-				key |= (u64)(tcw.full & TCWPalTextureCacheMask.full) << 32;
+				// Bits 0-5 encode dimensions, 6-8 CPU palette options.
+				// Distinguish a GPU palette from CPU palette 0 / nearest.
+				key |= ((u64)(tcw.full & ~paletteBits) << 32) | (1u << 9);
 			else
 				// Paletted textures have a palette selection that must be part of the key
 				// We also add the palette type to the key to avoid thrashing the cache
@@ -198,8 +203,15 @@ public:
 				key |= ((u64)tcw.full << 32) | ((PAL_RAM_CTRL & 3) << 6) | ((tsp.FilterMode != 0) << 8);
 		}
 		else
-			key |= (u64)(tcw.full & TCWTextureCacheMask.full) << 32;
+			key |= (u64)(tcw.full & (~paletteBits | scanOrder)) << 32;
 
+		return key;
+	}
+
+public:
+	Texture *getTextureCacheData(TSP tsp, TCW tcw, int area)
+	{
+		const u64 key = textureKey(tsp, tcw, area);
 		auto it = cache.find(key);
 
 		Texture* texture;
@@ -274,13 +286,6 @@ public:
 
 protected:
 	std::unordered_map<u64, Texture> cache;
-	// Only use TexU and TexV from TSP in the cache key
-	//     TexV : 7, TexU : 7
-	const TSP TSPTextureCacheMask = { { 7, 7 } };
-	//     TexAddr : 0x1FFFFF, StrideSel : 0, ScanOrder : 1, PixelFmt : 7, VQ_Comp : 1, MipMapped : 1
-	const TCW TCWTextureCacheMask = { { 0x1FFFFF, 0, 1, 7, 1, 1 } };
-	//     TexAddr : 0x1FFFFF, PalSelect : 0, PixelFmt : 7, VQ_Comp : 1, MipMapped : 1
-	const TCW TCWPalTextureCacheMask = { { 0x1FFFFF, 0, 0, 7, 1, 1 } };
 };
 
 template<typename Packer = RGBAPacker>

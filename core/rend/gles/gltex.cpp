@@ -130,6 +130,9 @@ void TextureCacheData::UploadToGPUGl4(int width, int height, const u8 *temp_tex_
 
 void TextureCacheData::UploadToGPU(int width, int height, const u8 *temp_tex_buffer, bool mipmapped, bool mipmapsIncluded)
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	detachRetained();
+#endif
 	((*this).*uploadToGpu)(width, height, temp_tex_buffer, mipmapped, mipmapsIncluded);
 	glCheck();
 }
@@ -146,6 +149,10 @@ void TextureCacheData::setUploadToGPUFlavor()
 
 bool TextureCacheData::Delete()
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	if (retained)
+		return false;
+#endif
 	if (!BaseTextureCacheData::Delete())
 		return false;
 
@@ -206,6 +213,10 @@ GLuint BindRTT(bool withDepthBuffer)
 	glTexImage2D(GL_TEXTURE_2D, 0, channels, fbw, fbh, 0, channels, format, 0);
 
 	gl.rtt.framebuffer = std::make_unique<GlFramebuffer>((int)fbw, (int)fbh, withDepthBuffer, texture);
+#ifdef LIBRETRO_FRAME_CLOCK
+	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+		return 0;
+#endif
 
 	glViewport(0, 0, fbw, fbh);
 
@@ -275,14 +286,28 @@ void ReadRTTBuffer()
 		getPvrFramebufferSize(*gl.rendContext, wpo2, hpo2);
 		if (wpo2 <= 1024 && hpo2 <= 1024)
 		{
+#ifdef LIBRETRO_FRAME_CLOCK
+			auto *texture_data = static_cast<TextureCacheData *>(gl.rendContext->draw.gpuTarget);
+			if (texture_data == nullptr)
+				texture_data = TexCache.getRTTexture(tex_addr, fb_packmode, wpo2, hpo2);
+			texture_data->detachRetained();
+#else
 			TextureCacheData *texture_data = TexCache.getRTTexture(tex_addr, fb_packmode, wpo2, hpo2);
+#endif
 			glcache.DeleteTextures(1, &texture_data->texID);
 			texture_data->texID = gl.rtt.framebuffer->detachTexture();
 			// not allocated by glTexStorage2D
 			texture_data->storage = {};
 			texture_data->dirty = 0;
-			texture_data->unprotectVRam();
+#ifdef LIBRETRO_FRAME_CLOCK
+			if (!gl.rendContext->draw.gpuTarget)
+#endif
+				texture_data->unprotectVRam();
 		}
+#ifdef LIBRETRO_FRAME_CLOCK
+		else
+			throw RendererException("RTT exceeds the texture cache dimensions");
+#endif
 	}
 	glBindFramebuffer(GL_FRAMEBUFFER, gl.ofbo.origFbo);
 }
@@ -300,6 +325,9 @@ BaseTextureCacheData *OpenGLRenderer::GetTexture(TSP tsp, TCW tcw, int area)
 	}
 	else if (tf->IsCustomTextureAvailable())
 	{
+#ifdef LIBRETRO_FRAME_CLOCK
+		tf->detachRetained();
+#endif
 		TexCache.DeleteLater(tf->texID);
 		tf->texID = 0;
 		tf->CheckCustomTexture();

@@ -587,7 +587,10 @@ void SSAOptimizer::ConstPropPass()
 void SSAOptimizer::DeadCodeRemovalPass()
 {
 	u32 last_versions[sh4_reg_count];
-	std::set<RegValue> uses;
+	// In a backwards walk, all uses of a version are seen before
+	// its definition, and uses of older versions come afterwards.
+	u32 usedVersion[sh4_reg_count];
+	memset(usedVersion, -1, sizeof(usedVersion));
 
 	memset(last_versions, -1, sizeof(last_versions));
 	for (int opnum = (int)block->oplist.size() - 1; opnum >= 0; opnum--)
@@ -648,7 +651,7 @@ void SSAOptimizer::DeadCodeRemovalPass()
 				else
 				{
 					verify(op.rd.version[i] < last_versions[op.rd._reg + i]);
-					if (uses.find(RegValue(op.rd, i)) != uses.end())
+					if (usedVersion[op.rd._reg + i] == op.rd.version[i])
 					{
 						unused_rd = false;
 					}
@@ -670,7 +673,7 @@ void SSAOptimizer::DeadCodeRemovalPass()
 				else
 				{
 					verify(op.rd2.version[i] < last_versions[op.rd2._reg + i]);
-					if (uses.find(RegValue(op.rd2, i)) != uses.end())
+					if (usedVersion[op.rd2._reg + i] == op.rd2.version[i])
 					{
 						unused_rd = false;
 					}
@@ -689,17 +692,17 @@ void SSAOptimizer::DeadCodeRemovalPass()
 			if (op.rs1.is_reg())
 			{
 				for (u32 i = 0; i < op.rs1.count(); i++)
-					uses.insert(RegValue(op.rs1, i));
+					usedVersion[op.rs1._reg + i] = op.rs1.version[i];
 			}
 			if (op.rs2.is_reg())
 			{
 				for (u32 i = 0; i < op.rs2.count(); i++)
-					uses.insert(RegValue(op.rs2, i));
+					usedVersion[op.rs2._reg + i] = op.rs2.version[i];
 			}
 			if (op.rs3.is_reg())
 			{
 				for (u32 i = 0; i < op.rs3.count(); i++)
-					uses.insert(RegValue(op.rs3, i));
+					usedVersion[op.rs3._reg + i] = op.rs3.version[i];
 			}
 		}
 	}

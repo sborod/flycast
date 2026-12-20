@@ -12,6 +12,9 @@
 #include "emulator.h"
 #include "naomi2.h"
 #include "oslib/i18n.h"
+#ifdef LIBRETRO_FRAME_CLOCK
+#include "rend/osd.h"
+#endif
 
 #ifdef TEST_AUTOMATION
 #include "cfg/cfg.h"
@@ -1059,10 +1062,67 @@ void OpenGLRenderer::drawOSD()
 #endif
 }
 
+#ifdef LIBRETRO_FRAME_CLOCK
+void OpenGLRenderer::captureDrawState(TA_context *ctx)
+{
+	auto& draw = ctx->rend.draw;
+	draw.deferred = false;
+	draw.fogVert = FOG_COL_VERT;
+	draw.fogRam = FOG_COL_RAM;
+	draw.fogDensity = FOG_DENSITY;
+	draw.border = VO_BORDER_COL;
+	draw.shadowScale = FPU_SHAD_SCALE.scale_factor;
+	draw.alphaRef = PT_ALPHA_REF;
+	draw.independent = false;
+	draw.gpuTarget = nullptr;
+	if (!ctx->rend.isRTT && !config::EmulateFramebuffer)
+	{
+		getPvrFramebufferSize(ctx->rend, draw.viewport.x, draw.viewport.y);
+		getVideoShift(draw.shiftX, draw.shiftY);
+		draw.interlaced = SPG_CONTROL.interlace;
+		draw.vga = FB_R_CTRL.vclk_div && !draw.interlaced;
+		// VMU and gun overlays access mutable device state. Keep exclusive
+		// access through their draw when they are enabled.
+		draw.independent = CanDeferScreen() && settings.platform.isConsole();
+		for (int i = 0; i < 4; ++i)
+			if (vmu_lcd_status[2*i] || crosshairNeeded(i))
+				draw.independent = false;
+	}
+}
+
+bool OpenGLRenderer::CaptureResident(TA_context *ctx, BaseTextureCacheData *destination)
+{
+	// The outstanding GL draw only samples the cache. Any upload, table
+	// change or loader activity requires the usual exclusive Process path.
+	if (resetTextureCache || updatePalette || (updateFogTable && config::Fog)
+			|| custom_texture.enabled() || config::DumpTextures)
+		return false;
+	captureDrawState(ctx);
+	if (!ctx->rend.draw.independent)
+		return false;
+	auto& inputs = ctx->rend.inputs;
+	for (auto& t : inputs.textures)
+	{
+		t.handle = TexCache.resident(t.tsp, t.tcw, destination);
+		if (!t.handle)
+			return false;
+	}
+	inputs.collected = false;
+	inputs.captured = true;
+	return true;
+}
+#endif
+
 void OpenGLRenderer::Process(TA_context* ctx)
 {
 	if (gl.gl_major < 3 && settings.platform.isNaomi2())
 		throw RendererException(i18n::T("OpenGL ES 3.0+ required for Naomi 2"));
+#ifdef LIBRETRO_FRAME_CLOCK
+	if (resetTextureCache)
+		ResolveScreen(false);
+	captureDrawState(ctx);
+	auto& draw = ctx->rend.draw;
+#endif
 	gl.rendContext = &ctx->rend;
 	if (resetTextureCache) {
 		TexCache.Clear();
@@ -1071,17 +1131,147 @@ void OpenGLRenderer::Process(TA_context* ctx)
 	TexCache.Cleanup();
 
 	if (updateFogTable && config::Fog) {
+#ifdef LIBRETRO_FRAME_CLOCK
+		if (fogTextureId == retainedFog)
+			fogTextureId = 0;
+#endif
 		updateFogTable = false;
 		updateFogTexture((u8 *)FOG_TABLE, getFogTextureSlot(), gl.single_channel_format);
 	}
 	if (updatePalette) {
+#ifdef LIBRETRO_FRAME_CLOCK
+		if (paletteTextureId == retainedPalette)
+			paletteTextureId = 0;
+#endif
 		updatePaletteTexture(getPaletteTextureSlot());
 		updatePalette = false;
 	}
 	if (!ctx->rend.isRTT && ctx->rend.swapInterval > 0)
 		GraphicsContext::Instance()->setSwapInterval(ctx->rend.swapInterval);
+#ifdef LIBRETRO_FRAME_CLOCK
+	if (ctx->rend.isRTT && !config::RenderToTextureBuffer && !config::EmulateFramebuffer
+			&& CanDeferScreen() && settings.platform.isConsole() && !custom_texture.enabled()
+			&& ctx->rend.fb_W_CTRL.fb_packmode <= 3)
+	{
+		getPvrFramebufferSize(ctx->rend, draw.viewport.x, draw.viewport.y);
+		draw.independent = draw.viewport.x <= 1024 && draw.viewport.y <= 1024;
+	}
+	if (!draw.independent || !ta_capture_inputs(ctx))
+		ta_parse(ctx, gl.prim_restart_fixed_supported || gl.prim_restart_supported);
+	if (ctx->rend.isRTT && draw.independent)
+	{
+		// Resolve sources before reserving the destination: a pass may read
+		// its own old texture. Remove the VRAM watch while SH4 is still idle.
+		// GL replaces the binding only after the draw, in submission order.
+		draw.gpuTarget = TexCache.getRTTexture(ctx->rend.fb_W_SOF1 & VRAM_MASK,
+				ctx->rend.fb_W_CTRL.fb_packmode, draw.viewport.x, draw.viewport.y);
+		draw.gpuTarget->unprotectVRam();
+	}
+#else
 	ta_parse(ctx, gl.prim_restart_fixed_supported || gl.prim_restart_supported);
+#endif
 }
+
+#ifdef LIBRETRO_FRAME_CLOCK
+void OpenGLRenderer::FinishScene(TA_context *ctx)
+{
+	gl.rendContext = &ctx->rend;
+	if (ctx->rend.inputs.captured)
+		ta_parse(ctx, gl.prim_restart_fixed_supported || gl.prim_restart_supported);
+}
+
+// Only the primary texture is sampled by the non-OIT GLES DrawStrips path.
+static void visitTextures(rend_context& ctx, void (TextureCacheData::*action)())
+{
+	if (ctx.inputs.captured)
+	{
+		for (auto& t : ctx.inputs.textures)
+			if (t.handle != nullptr)
+				(static_cast<TextureCacheData *>(t.handle)->*action)();
+		return;
+	}
+	for (auto *list : { &ctx.global_param_op, &ctx.global_param_pt, &ctx.global_param_tr })
+		for (const PolyParam& poly : *list)
+			if (poly.texture != nullptr)
+				(static_cast<TextureCacheData *>(poly.texture)->*action)();
+}
+
+bool OpenGLRenderer::DeferCommands(TA_context *ctx) noexcept
+{
+	verify(!deferredCommands && !deferred.draw.deferred);
+	visitTextures(ctx->rend, &TextureCacheData::retain);
+	retainedFog = fogTextureId;
+	retainedPalette = paletteTextureId;
+	ctx->rend.draw.deferred = true;
+	deferredCommands.reset(ctx);
+	gl.rendContext = nullptr;
+	return true;
+}
+
+void OpenGLRenderer::DeferScreen()
+{
+	verify(!deferredCommands && !deferred.draw.deferred);
+	// Keep just the parsed scene. Return the TA command buffers immediately
+	// and reuse the vector capacities from the previously deferred scene.
+	std::swap(deferred, *gl.rendContext);
+	gl.rendContext = nullptr;
+	deferred.draw.deferred = true;
+	visitTextures(deferred, &TextureCacheData::retain);
+	retainedFog = fogTextureId;
+	retainedPalette = paletteTextureId;
+}
+
+void OpenGLRenderer::ResolveScreen(bool draw)
+{
+	auto& scene = deferredCommands ? deferredCommands->rend : deferred;
+	if (!scene.draw.deferred)
+		return;
+	if (draw)
+	{
+		auto bindTables = [&](GLuint fog, GLuint palette) {
+			glActiveTexture(getFogTextureSlot());
+			glBindTexture(GL_TEXTURE_2D, fog);
+			glActiveTexture(getPaletteTextureSlot());
+			glBindTexture(GL_TEXTURE_2D, palette);
+			glActiveTexture(GL_TEXTURE0);
+		};
+		auto restore = [&] {
+			gl.rendContext = nullptr;
+			bindTables(fogTextureId, paletteTextureId);
+			restoreCurrentFramebuffer();
+		};
+		saveCurrentFramebuffer();
+		bindTables(retainedFog, retainedPalette);
+		gl.rendContext = &scene;
+		try {
+			if (deferredCommands)
+				FinishScene(deferredCommands.get());
+			if (!renderFrame(scene.framebufferWidth, scene.framebufferHeight))
+				throw RendererException("Could not restore the deferred screen");
+		} catch (...) {
+			restore();
+			releaseDeferred(scene);
+			throw;
+		}
+		restore();
+	}
+	releaseDeferred(scene);
+}
+
+void OpenGLRenderer::releaseDeferred(rend_context& scene)
+{
+	visitTextures(scene, &TextureCacheData::release);
+	if (retainedFog != fogTextureId)
+		glcache.DeleteTextures(1, &retainedFog);
+	if (retainedPalette != paletteTextureId)
+		glcache.DeleteTextures(1, &retainedPalette);
+	retainedFog = retainedPalette = 0;
+	if (deferredCommands)
+		deferredCommands.reset();
+	else
+		deferred.Clear();
+}
+#endif
 
 static void upload_vertex_indices()
 {
@@ -1125,11 +1315,18 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	ShaderUniforms.depth_coefs[3] = 0;
 
 	//VERT and RAM fog color constants
+#ifdef LIBRETRO_FRAME_CLOCK
+	const auto& draw = gl.rendContext->draw;
+	draw.fogVert.getRGBColor(ShaderUniforms.ps_FOG_COL_VERT);
+	draw.fogRam.getRGBColor(ShaderUniforms.ps_FOG_COL_RAM);
+	ShaderUniforms.fog_den_float = draw.fogDensity.get() * config::ExtraDepthScale;
+#else
 	FOG_COL_VERT.getRGBColor(ShaderUniforms.ps_FOG_COL_VERT);
 	FOG_COL_RAM.getRGBColor(ShaderUniforms.ps_FOG_COL_RAM);
 
 	//Fog density constant
 	ShaderUniforms.fog_den_float = FOG_DENSITY.get() * config::ExtraDepthScale;
+#endif
 
 	gl.rendContext->fog_clamp_min.getRGBAColor(ShaderUniforms.fog_clamp_min);
 	gl.rendContext->fog_clamp_max.getRGBAColor(ShaderUniforms.fog_clamp_max);
@@ -1141,16 +1338,28 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 		if (gl.modvol_shader.depth_scale != -1)
 			glUniform4fv(gl.modvol_shader.depth_scale, 1, ShaderUniforms.depth_coefs);
 		glUniformMatrix4fv(gl.modvol_shader.ndcMat, 1, GL_FALSE, &ShaderUniforms.ndcMat[0][0]);
+#ifdef LIBRETRO_FRAME_CLOCK
+		glUniform1f(gl.modvol_shader.sp_ShaderColor, 1 - draw.shadowScale / 256.f);
+#else
 		glUniform1f(gl.modvol_shader.sp_ShaderColor, 1 - FPU_SHAD_SCALE.scale_factor / 256.f);
+#endif
 
 		glcache.UseProgram(gl.n2ModVolShader.program);
 		if (gl.n2ModVolShader.depth_scale != -1)
 			glUniform4fv(gl.n2ModVolShader.depth_scale, 1, ShaderUniforms.depth_coefs);
 		glUniformMatrix4fv(gl.n2ModVolShader.ndcMat, 1, GL_FALSE, &ShaderUniforms.ndcMat[0][0]);
+#ifdef LIBRETRO_FRAME_CLOCK
+		glUniform1f(gl.n2ModVolShader.sp_ShaderColor, 1 - draw.shadowScale / 256.f);
+#else
 		glUniform1f(gl.n2ModVolShader.sp_ShaderColor, 1 - FPU_SHAD_SCALE.scale_factor / 256.f);
+#endif
 	}
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	ShaderUniforms.PT_ALPHA = (draw.alphaRef & 0xFF) / 255.0f;
+#else
 	ShaderUniforms.PT_ALPHA=(PT_ALPHA_REF&0xFF)/255.0f;
+#endif
 
 	if (config::EmulateFramebuffer && gl.rendContext->fb_W_CTRL.fb_dither && gl.rendContext->fb_W_CTRL.fb_packmode <= 3)
 	{
@@ -1204,6 +1413,14 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	{
 		this->width = width;
 		this->height = height;
+#ifdef LIBRETRO_FRAME_CLOCK
+		if (!config::EmulateFramebuffer)
+		{
+			gl.ofbo.shiftX = draw.shiftX;
+			gl.ofbo.shiftY = draw.shiftY;
+		}
+		else
+#endif
 		getVideoShift(gl.ofbo.shiftX, gl.ofbo.shiftY);
 #ifdef LIBRETRO
 		if (config::EmulateFramebuffer)
@@ -1232,7 +1449,11 @@ bool OpenGLRenderer::renderFrame(int width, int height)
     glClearStencil(0);
 	glClear(GL_STENCIL_BUFFER_BIT | GL_DEPTH_BUFFER_BIT); glCheck();
 	if (!is_rtt)
+#ifdef LIBRETRO_FRAME_CLOCK
+		glcache.ClearColor(draw.border.red(), draw.border.green(), draw.border.blue(), 1.f);
+#else
 		glcache.ClearColor(VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f);
+#endif
 	else
 		glcache.ClearColor(0.f, 0.f, 0.f, 0.f);
 
@@ -1274,6 +1495,15 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	}
 
 	DrawStrips();
+#ifdef LIBRETRO_FRAME_CLOCK
+	if (draw.deferred)
+	{
+		// The next partial update needs the scene color, not a second output
+		// pass into the external framebuffer (which may still be in use).
+		GlVertexArray::unbind();
+		return true;
+	}
+#endif
 #ifdef LIBRETRO
 	if (!is_rtt && !config::EmulateFramebuffer)
 		postProcessor.render(glsm_get_current_framebuffer());
@@ -1292,7 +1522,11 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 	}
 	GlVertexArray::unbind();
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	return true; // distinguish a successful RTT from a failed FBO bind
+#else
 	return !is_rtt;
+#endif
 }
 
 void OpenGLRenderer::initVideoRoutingFrameBuffer()
@@ -1323,6 +1557,10 @@ void OpenGLRenderer::initVideoRoutingFrameBuffer()
 
 void OpenGLRenderer::Term()
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	ResolveScreen(false);
+	gl.rendContext = nullptr;
+#endif
 	TexCache.Clear();
 	gles_term();
 }
@@ -1330,7 +1568,15 @@ void OpenGLRenderer::Term()
 bool OpenGLRenderer::Render()
 {
 	saveCurrentFramebuffer();
+#ifdef LIBRETRO_FRAME_CLOCK
+	if (!renderFrame(gl.rendContext->framebufferWidth, gl.rendContext->framebufferHeight))
+	{
+		restoreCurrentFramebuffer();
+		throw RendererException("Could not bind the render target");
+	}
+#else
 	renderFrame(gl.rendContext->framebufferWidth, gl.rendContext->framebufferHeight);
+#endif
 	if (gl.rendContext->isRTT) {
 		restoreCurrentFramebuffer();
 		return false;
@@ -1340,6 +1586,9 @@ bool OpenGLRenderer::Render()
 	{
 		frameRendered = true;
 		clearLastFrame = false;
+#ifdef LIBRETRO_FRAME_CLOCK
+		if (!gl.rendContext->draw.independent)
+#endif
 		drawOSD();
 		renderVideoRouting();
 	}

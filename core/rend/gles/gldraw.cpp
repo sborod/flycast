@@ -3,6 +3,9 @@
 #include "quad.h"
 #include "rend/osd.h"
 #include "naomi2.h"
+#ifdef LIBRETRO_FRAME_CLOCK
+#include "strip_visibility.h"
+#endif
 #ifdef LIBRETRO
 #include "postprocess.h"
 #include "vmu_xhair.h"
@@ -137,7 +140,13 @@ void SetGPState(const PolyParam* gp,u32 cflip=0)
 
 	Rect clip_rect;
 	TileClipping clipmode = setTileClip(gp->tileclip, clip_rect);
+#ifdef LIBRETRO_FRAME_CLOCK
+	auto *entry = static_cast<TextureCacheData *>(gp->texture);
+	const auto binding = entry ? entry->binding(gl.rendContext->draw.deferred) : TextureCacheData::Binding{};
+	const auto *texture = entry ? &binding : nullptr;
+#else
 	TextureCacheData *texture = (TextureCacheData *)gp->texture;
+#endif
 	int gpuPalette = texture == nullptr || !texture->gpuPalette ? 0
 			: gp->tsp.FilterMode + 1;
 	if (gpuPalette != 0)
@@ -194,6 +203,11 @@ void SetGPState(const PolyParam* gp,u32 cflip=0)
 		glcache.StencilFunc(GL_ALWAYS, stencil, stencil);
 	}
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	// Failed texture decoding must not sample a previous draw's binding.
+	if (gp->pcw.Texture && texture == nullptr)
+		glcache.BindTexture(GL_TEXTURE_2D, 0);
+#endif
 	if (texture != nullptr)
 	{
 		glcache.BindTexture(GL_TEXTURE_2D, texture->texID);
@@ -288,6 +302,11 @@ void DrawList(const std::vector<PolyParam>& gply, int first, int count)
 	if (count == 0)
 		return;
 	const PolyParam* params = &gply[first];
+#ifdef LIBRETRO_FRAME_CLOCK
+	const gles::StripVisibility view(*gl.rendContext, ShaderUniforms.ndcMat,
+			{config::RendererType, settings.platform.isConsole(), gl.is_gles && gl.gl_major >= 3,
+			 gl.prim_restart_fixed_supported && gl.index_type == GL_UNSIGNED_INT, config::EmulateFramebuffer});
+#endif
 
 	glcache.Enable(GL_STENCIL_TEST);
 	glcache.StencilFunc(GL_ALWAYS,0,0);
@@ -301,9 +320,16 @@ void DrawList(const std::vector<PolyParam>& gply, int first, int count)
 				&& params->isp.DepthMode == 0)
 			// depthFunc = never
 			continue;
+#ifdef LIBRETRO_FRAME_CLOCK
+		// Each surviving draw sets its own clipping, shader and sampler,
+		// including an explicit unbind for a missing texture.
+		if (!view.mayBeVisible(*params))
+			continue;
+#endif
 		SetGPState<Type,SortingEnabled>(params);
 		glDrawElements(GL_TRIANGLE_STRIP, params->count, gl.index_type,
-				(GLvoid*)(gl.get_index_size() * params->first)); glCheck();
+				(GLvoid*)(gl.get_index_size() * params->first));
+		glCheck();
 	}
 }
 

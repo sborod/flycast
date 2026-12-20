@@ -72,6 +72,16 @@
 #include "oslib/i18n.h"
 #include "input/dreampotato.h"
 #include "storage.h"
+#ifdef LIBRETRO_FRAME_CLOCK
+#include "timing/frame_clock.h"
+#include "timing/frame_stats.h"
+#include "video/geometry.h"
+#include "video/presentation.h"
+#include "hw/pvr/spg.h"
+#include "rend/transform_matrix.h"
+#include <cfenv>
+#include <thread>
+#endif
 
 // SMB support does not work when the path contains a back-slash, so just stick to using the portable forward-slash instead.
 constexpr char slash = '/';
@@ -112,10 +122,7 @@ constexpr char slash = '/';
 #include "libretro_core_options.h"
 #include "vmu_xhair.h"
 
-extern void retro_audio_init(void);
-extern void retro_audio_deinit(void);
-extern void retro_audio_flush_buffer(void);
-extern void retro_audio_upload(void);
+#include "retro_audio.h"
 
 std::string arcadeFlashPath;
 
@@ -179,7 +186,9 @@ unsigned per_content_vmus = 0;
 static bool first_run = true;
 static bool rotate_screen;
 static bool rotate_game;
+#ifndef LIBRETRO_FRAME_CLOCK
 static bool is_pal;
+#endif
 static int framebufferWidth;
 static int framebufferHeight;
 static int maxFramebufferWidth;
@@ -206,6 +215,7 @@ retro_environment_t               environ_cb;
 static retro_rumble_interface rumble;
 
 static void refresh_devices(bool first_startup);
+static void unloadContent();
 static void init_disk_control_interface();
 static bool read_m3u(const char *file);
 static void updateVibration(u32 port, float power, float inclination, u32 durationMs);
@@ -218,9 +228,44 @@ char vmu_dir_no_slash[PATH_MAX];
 char content_name[PATH_MAX];
 char g_roms_dir[PATH_MAX];
 static std::mutex mtx_serialization;
+#ifdef LIBRETRO_FRAME_CLOCK
+static lr::FrameClock frameClock(SH4_MAIN_CLOCK);
+static bool frameValid;
+static bool pixelFormatAccepted;
+static float submittedAspect;
+static double rejectedRate;
+static lr::FrameStats frameStats;
+
+static void cancelVibration()
+{
+	for (unsigned port = 0; port < MAPLE_PORTS; ++port)
+	{
+		vib_stop_time[port] = 0;
+		vib_strength[port] = vib_delta[port] = 0;
+		if (rumble.set_rumble_state)
+		{
+			rumble.set_rumble_state(port, RETRO_RUMBLE_STRONG, 0);
+			rumble.set_rumble_state(port, RETRO_RUMBLE_WEAK, 0);
+		}
+	}
+}
+
+static void invalidateFrame()
+{
+	frameValid = false;
+	lr::video::stop();
+	cancelVibration();
+	retro_audio_flush_buffer();
+	frameClock.reset();
+	rejectedRate = 0;
+	frameStats.reset();
+}
+#endif
 static bool gl_ctx_resetting = false;
 static bool is_dupe;
+#ifndef LIBRETRO_FRAME_CLOCK
 static u64 startTime;
+#endif
 
 // Disk swapping
 static struct retro_disk_control_callback retro_disk_control_cb;
@@ -385,7 +430,11 @@ void retro_init()
 
 	// Set color mode
 	unsigned color_mode = RETRO_PIXEL_FORMAT_XRGB8888;
+#ifdef LIBRETRO_FRAME_CLOCK
+	pixelFormatAccepted = environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &color_mode);
+#else
 	environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &color_mode);
+#endif
 
 	init_kb_map();
 	struct retro_keyboard_callback kb_callback = { &retro_keyboard_event };
@@ -427,6 +476,10 @@ void retro_init()
 void retro_deinit()
 {
 	INFO_LOG(COMMON, "retro_deinit");
+#ifdef LIBRETRO_FRAME_CLOCK
+	if (frameValid || !game_data.empty())
+		retro_unload_game();
+#endif
 	first_run = true;
 	memset(device_type, -1, sizeof(device_type));
 
@@ -556,6 +609,7 @@ static bool set_variable_visibility(void)
 
 	// Show/hide settings-dependent options
 
+#ifndef LIBRETRO_FRAME_CLOCK
 	// Only for threaded renderer
 	bool threadedRenderingWasEnabled = threadedRenderingEnabled;
 	threadedRenderingEnabled = true;
@@ -570,6 +624,7 @@ static bool set_variable_visibility(void)
 		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
 		updated = true;
 	}
+#endif
 
 #if defined(HAVE_OIT) || defined(HAVE_VULKAN) || defined(HAVE_D3D11)
 	// Only for per-pixel renderers
@@ -607,6 +662,7 @@ static bool set_variable_visibility(void)
 	}
 #endif
 
+#ifndef LIBRETRO_FRAME_CLOCK
 	// Only if automatic frame skipping is disabled
 	bool autoSkipFrameWasEnabled = autoSkipFrameEnabled;
 
@@ -625,6 +681,7 @@ static bool set_variable_visibility(void)
 		updated = true;
 	}
 
+#endif
 	// Show/hide expansion slots options
 	if (devices_need_refresh)
 	{
@@ -736,9 +793,15 @@ static void setGameGeometry(retro_game_geometry& geometry)
 	if (rotate_screen)
 		geometry.aspect_ratio = 1 / geometry.aspect_ratio;
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	// The frontend rotates the delivered pixels after presentation.
+	geometry.max_width = maxFramebufferWidth;
+	geometry.max_height = maxFramebufferHeight;
+#else
 	// Use same height for rotation potential
 	geometry.max_width = std::max(maxFramebufferWidth, framebufferWidth);
 	geometry.max_height = geometry.max_width;
+#endif
 
 	// Avoid gigantic window size at startup
 	geometry.base_width = 640;
@@ -774,6 +837,30 @@ static bool retro_refresh_av_info()
 {
 	retro_system_av_info avinfo;
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	// A mode change does not require either a geometry change or a new image.
+	// Keep the last accepted rate distinct from an offer the host refused.
+	const double accepted = fps_current;
+	if (!setAVInfo(avinfo))
+	{
+		rejectedRate = 0;
+		return false;
+	}
+	if (!double_is_equal(rejectedRate, avinfo.timing.fps))
+	{
+		if (environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &avinfo))
+		{
+			if (log_cb)
+				log_cb(RETRO_LOG_INFO, "Flycast frame clock: AV %.8f -> %.8f Hz\n", accepted, avinfo.timing.fps);
+			rejectedRate = 0;
+			return true;
+		}
+		rejectedRate = avinfo.timing.fps;
+		WARN_LOG(COMMON, "Frontend declined SPG rate %.8f", rejectedRate);
+	}
+	fps_current = accepted;
+	return false;
+#else
 	if (first_run || game_data.empty())
 		return false;
 
@@ -784,9 +871,14 @@ static bool retro_refresh_av_info()
 	}
 
 	return false;
+#endif
 }
 
+#ifdef LIBRETRO_FRAME_CLOCK
+static void updateGeometry(int w, int h, float aspectRatio)
+#else
 void retro_resize_renderer(int w, int h, float aspectRatio)
+#endif
 {
 	if (w == framebufferWidth && h == framebufferHeight && aspectRatio == framebufferAspectRatio)
 		return;
@@ -872,7 +964,12 @@ static void update_variables(bool first_startup)
 		rotate_screen = true;
 
 	var.key = CORE_OPTION_NAME "_internal_resolution";
-	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+	bool readResolution = true;
+#ifdef LIBRETRO_FRAME_CLOCK
+	// The backing store is allocated for the session's maximum geometry.
+	readResolution = first_startup;
+#endif
+	if (readResolution && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
 	{
 		char str[100];
 		snprintf(str, sizeof(str), "%s", var.value);
@@ -934,8 +1031,14 @@ static void update_variables(bool first_startup)
 	}
 
 	if (!first_startup && previous_renderer != config::RendererType) {
+#ifdef LIBRETRO_FRAME_CLOCK
+		// Changing the GL pipeline requires recreating its owning context.
+		config::RendererType = previous_renderer;
+		WARN_LOG(RENDERER, "Renderer change takes effect on content reload");
+#else
 		rend_term_renderer();
 		rend_init_renderer();
+#endif
 	}
 
 #if defined(HAVE_OIT) || defined(HAVE_VULKAN) || defined(HAVE_D3D11)
@@ -957,6 +1060,7 @@ static void update_variables(bool first_startup)
 		config::PixelBufferSize = 0x20000000u;
 #endif
 
+#ifndef LIBRETRO_FRAME_CLOCK
 	if ((config::AutoSkipFrame != 0) && config::ThreadedRendering)
 		libretro_detect_vsync_swap_interval = false;
 	else
@@ -973,6 +1077,7 @@ static void update_variables(bool first_startup)
 			libretro_detect_vsync_swap_interval = false;
 	}
 
+#endif
 	if (first_startup)
 	{
 		if (config::ThreadedRendering)
@@ -1259,11 +1364,83 @@ static void update_variables(bool first_startup)
 	}
 }
 
+#ifdef LIBRETRO_FRAME_CLOCK
+static void deliverFrame(const void *data, unsigned width, unsigned height, size_t pitch)
+{
+	updateGeometry(width, height, submittedAspect);
+	video_cb(data, width, height, pitch);
+}
+
+static void runField()
+{
+	if (!frameValid || !lr::video::start())
+		throw FlycastException("Video worker unavailable");
+	if (!emu.running())
+		emu.start();
+
+	bool fast = false;
+	environ_cb(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &fast);
+	settings.input.fastForwardMode = fast;
+	const u32 period = spg_FieldCycles();
+	if (!period)
+		throw FlycastException("Missing SPG timing");
+	if (fast)
+		frameClock.reset();
+	else
+		std::this_thread::sleep_until(frameClock.begin(lr::FrameClock::Clock::now(), period));
+
+	// The frontend thread owns both ends of the input snapshot: all four
+	// ports are updated before starting SH4. Maple cannot see a partial poll.
+	poll_cb();
+	os_UpdateInputState();
+	const u64 before = sh4_sched_now64();
+	frameStats.begin();
+	sh4_sched_set_budget(period);
+	{
+		// The JIT sets SH4 rounding modes. Do not leak them into the frontend.
+		struct ScopedFP
+		{
+			std::fenv_t saved;
+			ScopedFP() { std::fegetenv(&saved); }
+			~ScopedFP() { std::fesetenv(&saved); }
+		} restore;
+		emu.run();
+	}
+	const u64 after = sh4_sched_now64();
+	frameStats.endField();
+	frameClock.finish(before, after);
+	if (lr::video::failed())
+		throw FlycastException("Video submission failed");
+	if (led_state_cb)
+		retro_led_interface();
+	retro_refresh_av_info();
+	const bool image = lr::video::present(deliverFrame, submittedAspect);
+	if (!image)
+		video_cb(nullptr, framebufferWidth, framebufferHeight, 0);
+	retro_audio_upload();
+	frameStats.finish(before, after, image, SH4_MAIN_CLOCK, log_cb);
+	first_run = false;
+}
+#endif
+
 void retro_run()
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	std::lock_guard<std::mutex> guard(mtx_serialization);
+	if (!frameValid)
+	{
+		environ_cb(RETRO_ENVIRONMENT_SHUTDOWN, nullptr);
+		return;
+	}
+#endif
 	bool updated = false;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
+	{
+#ifdef LIBRETRO_FRAME_CLOCK
+		lr::video::beforeOptionChange();
+#endif
 		update_variables(false);
+	}
 
 	if (devices_need_refresh)
 		refresh_devices(false);
@@ -1288,6 +1465,15 @@ void retro_run()
 		return;
 	}
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	try {
+		runField();
+	} catch (const std::exception& e) {
+		ERROR_LOG(COMMON, "Frame failed: %s", e.what());
+		invalidateFrame();
+		environ_cb(RETRO_ENVIRONMENT_SHUTDOWN, nullptr);
+	}
+#else
 #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
 	if (isOpenGL(config::RendererType))
 		glsm_ctl(GLSM_CTL_STATE_BIND, nullptr);
@@ -1352,6 +1538,7 @@ void retro_run()
 		retro_audio_flush_buffer();
 
 	first_run = false;
+#endif
 }
 
 static bool loadGame()
@@ -1361,7 +1548,7 @@ static bool loadGame()
 	} catch (const FlycastException& e) {
 		ERROR_LOG(BOOT, "%s", e.what());
 		os_notify(e.what(), 5000);
-        retro_unload_game();
+		unloadContent();
 		return false;
 	}
 
@@ -1372,10 +1559,15 @@ void retro_reset()
 {
 	std::lock_guard<std::mutex> lock(mtx_serialization);
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	invalidateFrame();
+	first_run = true;
+#endif
 	emu.unloadGame();
 
 	config::ScreenStretching = 100;
-	loadGame();
+	if (!loadGame())
+		return;
 	if (rotate_game)
 		config::Widescreen.override(false);
 	config::Rotate90 = false;
@@ -1387,7 +1579,11 @@ void retro_reset()
 	retro_audio_flush_buffer();
 	coin_inserted = 0;
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	frameValid = true; // wait for retro_run to start the next interval
+#else
 	emu.start();
+#endif
 }
 
 #if defined(HAVE_OIT) || defined(HAVE_VULKAN) || defined(HAVE_D3D11)
@@ -2088,7 +2284,11 @@ static bool set_opengl_hw_render(u32 preferred)
 
 	params.context_reset         = context_reset;
 	params.context_destroy       = context_destroy;
+#ifdef LIBRETRO_FRAME_CLOCK
+	params.environ_cb            = lr::video::configure;
+#else
 	params.environ_cb            = environ_cb;
+#endif
 #if defined(TARGET_NO_STENCIL)
 	params.stencil               = false;
 #else
@@ -2214,6 +2414,18 @@ static bool set_dx11_hw_render()
 // Loading/unloading games
 bool retro_load_game(const struct retro_game_info *game)
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	bool canDuplicate = false;
+	if (!pixelFormatAccepted || !environ_cb(RETRO_ENVIRONMENT_GET_CAN_DUPE, &canDuplicate) || !canDuplicate)
+	{
+		ERROR_LOG(RENDERER, "Frame clock requires XRGB8888 and duplicate frame support");
+		return false;
+	}
+	first_run = true;
+	fps_current = fps_spg = rejectedRate = 0;
+	frameClock.reset();
+	rumble = {};
+#endif
 #if defined(IOS)
 	bool can_jit;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_JIT_CAPABLE, &can_jit) && !can_jit) {
@@ -2355,8 +2567,12 @@ bool retro_load_game(const struct retro_game_info *game)
 	}
 
 	u32 preferred;
+#ifdef LIBRETRO_FRAME_CLOCK
+	preferred = RETRO_HW_CONTEXT_OPENGLES3;
+#else
 	if (!environ_cb(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred))
 		preferred = RETRO_HW_CONTEXT_DUMMY;
+#endif
 	bool foundRenderApi = false;
 
 	if (preferred == RETRO_HW_CONTEXT_OPENGL || preferred == RETRO_HW_CONTEXT_OPENGL_CORE
@@ -2435,6 +2651,27 @@ bool retro_load_game(const struct retro_game_info *game)
 	// System may have changed - have to update hidden core options
 	set_variable_visibility();
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	// Widescreen and full framebuffer emulation can change during play
+	// unless forced by the game. A rotated game has widescreen disabled.
+	const auto limits = lr::video::outputLimits(config::RenderResolution, !rotate_game,
+			config::EmulateFramebuffer && config::EmulateFramebuffer.isReadOnly());
+	maxFramebufferWidth = limits.width;
+	maxFramebufferHeight = limits.height;
+	// Use the nominal geometry for duplicates until the first image arrives.
+	framebufferWidth = 640;
+	framebufferHeight = 480;
+	framebufferAspectRatio = getOutputFramebufferAspectRatio();
+	if (!lr::video::open(maxFramebufferWidth, maxFramebufferHeight))
+	{
+		ERROR_LOG(RENDERER, "Unable to initialize the EGL presentation backend");
+		retro_unload_game();
+		return false;
+	}
+	frameValid = true;
+	if (log_cb)
+		log_cb(RETRO_LOG_INFO, "Flycast frame clock: EGL, single target, %s\n", lr::video::syncMode());
+#endif
 	return true;
 }
 
@@ -2443,15 +2680,31 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info *i
 	return false;
 }
 
-void retro_unload_game()
+static void unloadContent()
 {
 	INFO_LOG(COMMON, "Flycast unloading game");
+#ifdef LIBRETRO_FRAME_CLOCK
+	invalidateFrame();
+	first_run = true;
+#endif
 	emu.unloadGame();
+#ifdef LIBRETRO_FRAME_CLOCK
+	lr::video::close();
+	rumble = {};
+#endif
 	dreampotato::term();
 	game_data.clear();
 	disk_paths.clear();
 	disk_labels.clear();
 	blankVmus();
+}
+
+void retro_unload_game()
+{
+#ifdef LIBRETRO_FRAME_CLOCK
+	std::lock_guard<std::mutex> guard(mtx_serialization);
+#endif
+	unloadContent();
 }
 
 
@@ -2490,6 +2743,13 @@ bool retro_serialize(void *data, size_t size)
 	DEBUG_LOG(SAVESTATE, "retro_serialize %d bytes", (int)size);
 	std::lock_guard<std::mutex> lock(mtx_serialization);
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	// No restart: the caller holds the only permit to execute SH4. The GL
+	// worker must finish writes to guest memory before the snapshot starts.
+	if (!data || !frameValid || !lr::video::waitForGuest())
+		return false;
+	const u64 before = sh4_sched_now64();
+#else
 	if (!first_run)
 		try {
 			emu.stop();
@@ -2497,6 +2757,7 @@ bool retro_serialize(void *data, size_t size)
 			ERROR_LOG(COMMON, "%s", e.what());
 			return false;
 		}
+#endif
 	bool result = false;
 	try {
 		Serializer ser(data, size);
@@ -2506,9 +2767,17 @@ bool retro_serialize(void *data, size_t size)
 		ERROR_LOG(SAVESTATE, "Saving state failed: %s", e.what());
 	} 
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	const u64 after = sh4_sched_now64();
+	if (log_cb)
+		log_cb(RETRO_LOG_INFO, "Flycast frame clock: save cycles=%llu->%llu\n",
+				(unsigned long long)before, (unsigned long long)after);
+	if (after != before)
+		return false;
+#else
 	if (!first_run)
 		emu.start();
-
+#endif
 	return result;
 }
 
@@ -2517,6 +2786,11 @@ bool retro_unserialize(const void * data, size_t size)
 	DEBUG_LOG(SAVESTATE, "retro_unserialize");
 	std::lock_guard<std::mutex> lock(mtx_serialization);
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	invalidateFrame();
+	if (!data || size < 8)
+		return false;
+#endif
 	if (!first_run)
 		try {
 			emu.stop();
@@ -2528,12 +2802,18 @@ bool retro_unserialize(const void * data, size_t size)
 	try {
 		Deserializer deser(data, size);
 		emu.loadstate(deser);
-	    retro_audio_flush_buffer();
+		retro_audio_flush_buffer();
+#ifdef LIBRETRO_FRAME_CLOCK
+		// Defer the next instruction, poll and AV notification to retro_run.
+		frameValid = true;
+		first_run = true;
+#else
 		if (!first_run)
 			emu.start();
+#endif
 
 		return true;
-	} catch (const Deserializer::Exception& e) {
+	} catch (const std::exception& e) {
 		ERROR_LOG(SAVESTATE, "Loading state failed: %s", e.what());
 		return false;
 	}
@@ -2564,7 +2844,11 @@ void retro_get_system_info(struct retro_system_info *info)
 #ifndef GIT_VERSION
 #define GIT_VERSION "undefined"
 #endif
+#ifdef LIBRETRO_FRAME_CLOCK
+   info->library_version = "0.1.0";
+#else
    info->library_version = GIT_VERSION;
+#endif
    info->valid_extensions = "chd|cdi|elf|cue|gdi|lst|bin|dat|zip|7z|m3u";
    info->need_fullpath = true;
    info->block_extract = true;
@@ -2582,10 +2866,12 @@ void retro_get_system_av_info(retro_system_av_info *info)
 		environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
 	}
 
+#ifndef LIBRETRO_FRAME_CLOCK
 	framebufferWidth = config::RenderResolution * 16 / 9;
 	framebufferHeight = config::RenderResolution;
 	maxFramebufferWidth = std::max(maxFramebufferWidth, framebufferWidth);
 	maxFramebufferHeight = std::max(maxFramebufferHeight, framebufferHeight);
+#endif
 	setAVInfo(*info);
 }
 
@@ -2597,8 +2883,14 @@ unsigned retro_get_region()
 // Controller
 void retro_set_controller_port_device(unsigned in_port, unsigned device)
 {
-	if (device_type[in_port] != (int)device && in_port < MAPLE_PORTS)
+#ifdef LIBRETRO_FRAME_CLOCK
+	std::lock_guard<std::mutex> guard(mtx_serialization);
+#endif
+	if (in_port < MAPLE_PORTS && device_type[in_port] != (int)device)
 	{
+#ifdef LIBRETRO_FRAME_CLOCK
+		lr::video::waitForGuest();
+#endif
 		devices_need_refresh = true;
 		device_type[in_port] = device;
 		switch (device)
@@ -2670,6 +2962,9 @@ static void refresh_devices(bool first_startup)
       if (settings.platform.isConsole())
          maple_ReconnectDevices();
 
+#ifdef LIBRETRO_FRAME_CLOCK
+      cancelVibration();
+#else
       if (rumble.set_rumble_state)
       {
          for(int i = 0; i < MAPLE_PORTS; i++)
@@ -2678,6 +2973,7 @@ static void refresh_devices(bool first_startup)
             rumble.set_rumble_state(i, RETRO_RUMBLE_WEAK,   0);
          }
       }
+#endif
    }
    else if (settings.platform.isConsole())
    {
@@ -3583,7 +3879,7 @@ void os_UpdateInputState()
 
 static void updateVibration(u32 port, float power, float inclination, u32 durationMs)
 {
-	if (!rumble.set_rumble_state)
+	if (port >= MAPLE_PORTS || !rumble.set_rumble_state)
 		return;
 
 	vib_strength[port] = power;
@@ -3619,6 +3915,11 @@ static void release_key(unsigned dc_keycode)
 
 static void retro_keyboard_event(bool down, unsigned keycode, uint32_t character, uint16_t key_modifiers)
 {
+	if (keycode >= RETROK_LAST)
+		return;
+#ifdef LIBRETRO_FRAME_CLOCK
+	std::lock_guard<std::mutex> guard(relPosMutex);
+#endif
 	// Dreamcast keyboard emulation
 	if (keycode == RETROK_LSHIFT || keycode == RETROK_RSHIFT)
 	{
@@ -3700,6 +4001,11 @@ void fatal_error(const char* text, ...)
 
 static bool retro_set_eject_state(bool ejected)
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	// Changing discs can change rendering overrides, including RTT writeback.
+	std::lock_guard<std::mutex> guard(mtx_serialization);
+	lr::video::beforeOptionChange();
+#endif
 	disc_tray_open = ejected;
 	if (ejected)
 	{
@@ -3709,7 +4015,7 @@ static bool retro_set_eject_state(bool ejected)
 	else
 	{
 		try {
-			emu.insertGdrom(disk_paths[disk_index]);
+			emu.insertGdrom(disk_index < disk_paths.size() ? disk_paths[disk_index] : "");
 			return true;
 		} catch (const FlycastException& e) {
 			ERROR_LOG(GDROM, "%s", e.what());
@@ -3730,6 +4036,10 @@ static unsigned retro_get_image_index()
 
 static bool retro_set_image_index(unsigned index)
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	std::lock_guard<std::mutex> guard(mtx_serialization);
+	lr::video::beforeOptionChange();
+#endif
 	disk_index = index;
 	try {
 		if (disk_index >= disk_paths.size())

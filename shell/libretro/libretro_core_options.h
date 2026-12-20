@@ -527,6 +527,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       },
       "0",
    },
+#ifndef LIBRETRO_FRAME_CLOCK
    {
       CORE_OPTION_NAME "_delay_frame_swapping",
       "Delay Frame Swapping",
@@ -555,6 +556,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       },
       "disabled",
    },
+#endif
    {
       CORE_OPTION_NAME "_pvr2_filtering",
       "PowerVR2 Post-processing Filter",
@@ -630,6 +632,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       },
       "enabled",
    },
+#ifndef LIBRETRO_FRAME_CLOCK
    {
       CORE_OPTION_NAME "_threaded_rendering",
       "Threaded Rendering",
@@ -696,6 +699,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       },
       "disabled",
    },
+#endif
    {
       CORE_OPTION_NAME "_widescreen_cheats",
       "Widescreen Cheats (Restart Required)",

@@ -30,6 +30,24 @@ static TA_context *vd_ctx;
 
 constexpr u32 ListType_None = -1;
 
+static BaseTextureCacheData *sceneTexture(TSP tsp, TCW tcw, int area = 0)
+{
+#ifdef LIBRETRO_FRAME_CLOCK
+	auto& inputs = vd_rc.inputs;
+	if (inputs.captured)
+	{
+		// Once SH4 has resumed, never fall back to reading live VRAM.
+		if (area != 0 || inputs.next >= inputs.textures.size())
+			throw RendererException("Uncaptured texture in TA stream");
+		auto& t = inputs.textures[inputs.next++];
+		if (t.tsp.full != tsp.full || t.tcw.full != tcw.full)
+			throw RendererException("TA texture order mismatch");
+		return t.handle;
+	}
+#endif
+	return renderer->GetTexture(tsp, tcw, area);
+}
+
 static f32 f16(u16 v)
 {
 	u32 z=v<<16;
@@ -550,7 +568,7 @@ private:
 		d_pp->tileclip = tileclip_val;
 
 		if (d_pp->pcw.Texture && fetchTextures)
-			d_pp->texture = renderer->GetTexture(d_pp->tsp, d_pp->tcw);
+			d_pp->texture = sceneTexture(d_pp->tsp, d_pp->tcw);
 	}
 
 	#define glob_param_bdc(pp) glob_param_bdc_( (TA_PolyParam0*)pp)
@@ -610,7 +628,7 @@ private:
 		CurrentPP->tsp1.full = pp->tsp1.full;
 		CurrentPP->tcw1.full = pp->tcw1.full;
 		if (pp->pcw.Texture && fetchTextures)
-			CurrentPP->texture1 = renderer->GetTexture(pp->tsp1, pp->tcw1, 1);
+			CurrentPP->texture1 = sceneTexture(pp->tsp1, pp->tcw1, 1);
 	}
 
 	// Intensity, with Two Volumes
@@ -623,7 +641,7 @@ private:
 		CurrentPP->tsp1.full = pp->tsp1.full;
 		CurrentPP->tcw1.full = pp->tcw1.full;
 		if (pp->pcw.Texture && fetchTextures)
-			CurrentPP->texture1 = renderer->GetTexture(pp->tsp1, pp->tcw1, 1);
+			CurrentPP->texture1 = sceneTexture(pp->tsp1, pp->tcw1, 1);
 	}
 
 	static void TACALL AppendPolyParam4B(void* vpp)
@@ -982,7 +1000,7 @@ private:
 		d_pp->tileclip = tileclip_val;
 
 		if (d_pp->pcw.Texture && fetchTextures)
-			d_pp->texture = renderer->GetTexture(d_pp->tsp, d_pp->tcw);
+			d_pp->texture = sceneTexture(d_pp->tsp, d_pp->tcw);
 
 		SFaceBaseColor = spr->BaseCol;
 		SFaceOffsColor = spr->OffsCol;
@@ -1166,6 +1184,126 @@ private:
 static void getRegionTileClipping(u32& xmin, u32& xmax, u32& ymin, u32& ymax);
 static void getRegionSettings(int passNumber, RenderPass& pass);
 
+#ifdef LIBRETRO_FRAME_CLOCK
+// The header walk needs only the new TA context and the guest region array.
+// It can overlap drawing the previous scene. Only GL resolves the handles.
+// Multi-pass, split or noncanonical streams use the synchronous parser.
+bool ta_collect_inputs(TA_context *ctx)
+{
+	auto& inputs = ctx->rend.inputs;
+	inputs.collected = inputs.captured = false;
+	if (ctx->nextContext || settings.platform.isNaomi2())
+		return false;
+	inputs.next = 0;
+	inputs.textures.clear();
+	const auto& bg = ctx->rend.global_param_op.front();
+	if (bg.pcw.Texture)
+		inputs.textures.push_back({bg.tsp, bg.tcw, nullptr});
+	const auto *data = reinterpret_cast<const Ta_Dma *>(ctx->getTADataBegin());
+	const auto *end = reinterpret_cast<const Ta_Dma *>(ctx->getTADataEnd());
+	if ((ctx->getTADataEnd() - ctx->getTADataBegin()) % sizeof(Ta_Dma))
+		return false; // a restored command buffer may end inside a word
+	const auto& types = TaTypeLut::instance();
+	u32 list = ListType_None;
+	unsigned vertexSize = 0;
+	bool polygon = false;
+	while (data < end)
+	{
+		const PCW pcw = data->pcw;
+		unsigned size = SZ32;
+		switch (pcw.ParaType)
+		{
+		case ParamType_End_Of_List:
+			list = ListType_None;
+			vertexSize = 0;
+			break;
+		case ParamType_User_Tile_Clip:
+			break;
+		case ParamType_Polygon_or_Modifier_Volume:
+		case ParamType_Sprite:
+		{
+			polygon = false;
+			if (list == ListType_None)
+				list = pcw.ListType;
+			if (list > ListType_Punch_Through)
+				return false;
+			if (IsModVolList(list))
+			{
+				if (pcw.ParaType == ParamType_Sprite)
+					return false;
+				vertexSize = SZ64;
+				break;
+			}
+			if (pcw.ParaType == ParamType_Sprite)
+				vertexSize = SZ64;
+			else
+			{
+				polygon = true;
+				const u32 type = types.table[pcw.obj_ctrl];
+				if (type == TaTypeLut::INVALID_TYPE || u8(type >> 8) >= 3)
+					return false; // two-volume headers have additional inputs
+				size = type >> 30;
+				const unsigned vertex = u8(type);
+				vertexSize = vertex == 5 || vertex == 6 ? SZ64 : SZ32;
+			}
+			if (pcw.Texture)
+			{
+				TSP tsp;
+				TCW tcw;
+				tsp.full = data->data_32[1];
+				tcw.full = data->data_32[2];
+				inputs.textures.push_back({tsp, tcw, nullptr});
+			}
+			break;
+		}
+		case ParamType_Vertex_Parameter:
+			if (!vertexSize)
+				return false;
+			// Consecutive vertices cannot introduce texture dependencies.
+			// Skip whole runs, testing the strip boundary only at a change
+			// of command. A 64-byte vertex has an untyped second half.
+			if (vertexSize == SZ32)
+			{
+				do {
+					++data;
+				} while (data != end && data->pcw.ParaType == ParamType_Vertex_Parameter);
+			}
+			else
+			{
+				do {
+					if (end - data < SZ64)
+						return false;
+					data += SZ64;
+				} while (data != end && data->pcw.ParaType == ParamType_Vertex_Parameter);
+			}
+			if (polygon && !(data - vertexSize)->pcw.EndOfStrip)
+				return false;
+			continue;
+		default:
+			return false;
+		}
+		if (size == 0 || size > unsigned(end - data))
+			return false;
+		data += size;
+	}
+	getRegionSettings(0, inputs.region);
+	inputs.collected = true;
+	return true;
+}
+
+bool ta_capture_inputs(TA_context *ctx)
+{
+	auto& inputs = ctx->rend.inputs;
+	if (!inputs.collected && !ta_collect_inputs(ctx))
+		return false;
+	inputs.collected = false;
+	for (auto& t : inputs.textures)
+		t.handle = renderer->GetTexture(t.tsp, t.tcw);
+	inputs.captured = true;
+	return true;
+}
+#endif
+
 static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, rend_context& ctx, bool primRestart)
 {
 	const bool perPixel = config::RendererType == RenderType::OpenGL_OIT
@@ -1221,13 +1359,18 @@ void setTileClipping(rend_context& ctx)
 static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 {
 	verify(vd_ctx == nullptr);
+	// A mismatched captured texture can abort decoding. Never leave the
+	// parser pointing at a context that is about to return to the pool.
+	struct ResetContext {
+		~ResetContext() { vd_ctx = nullptr; }
+	} resetContext;
 	vd_ctx = ctx;
 
 	ta_parse_reset();
 
 	PolyParam *bgpp = &vd_rc.global_param_op.front();
 	if (bgpp->pcw.Texture)
-		bgpp->texture = renderer->GetTexture(bgpp->tsp, bgpp->tcw);
+		bgpp->texture = sceneTexture(bgpp->tsp, bgpp->tcw);
 
 	TA_context *childCtx = ctx;
 	int pass = 0;
@@ -1262,7 +1405,12 @@ static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 		{
 			vd_rc.render_passes.emplace_back();
 			RenderPass& render_pass = vd_rc.render_passes.back();
-			getRegionSettings(pass, render_pass);
+#ifdef LIBRETRO_FRAME_CLOCK
+			if (vd_rc.inputs.captured)
+				render_pass = vd_rc.inputs.region;
+			else
+#endif
+				getRegionSettings(pass, render_pass);
 			render_pass.op_count = vd_rc.global_param_op.size();
 			render_pass.pt_count = vd_rc.global_param_pt.size();
 			render_pass.tr_count = vd_rc.global_param_tr.size();
@@ -1276,8 +1424,6 @@ static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 		childCtx = childCtx->nextContext;
 		pass++;
 	}
-
-	vd_ctx = nullptr;
 }
 
 static void ta_parse_naomi2(TA_context* ctx, bool primRestart)

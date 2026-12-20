@@ -54,6 +54,17 @@
 settings_t settings;
 constexpr char const *BIOS_TITLE = "Dreamcast BIOS";
 
+// A threaded renderer does not require the CPU to run continuously.
+// In frame-driven mode the caller owns the CPU between run() and vblank().
+static bool usesCpuThread()
+{
+#ifdef LIBRETRO_FRAME_CLOCK
+	return false;
+#else
+	return config::ThreadedRendering;
+#endif
+}
+
 static void loadSpecialSettings()
 {
 	std::string& prod_id = settings.content.gameId;
@@ -825,7 +836,7 @@ void Emulator::stop()
 		state = Loaded;
 		getSh4Executor()->Stop();
 	}
-	if (config::ThreadedRendering)
+	if (usesCpuThread())
 	{
 		rend_cancel_emu_wait();
 		try {
@@ -908,6 +919,14 @@ void Emulator::loadstate(Deserializer& deser)
 		custom_texture.terminate();
 		custom_texture.init();
 	}
+#ifdef LIBRETRO_FRAME_CLOCK
+	else
+	{
+		// retro_unserialize has stopped GL submissions. Even preloaded images
+		// are copied asynchronously into cache entries invalidated by this load.
+		custom_texture.waitForPendingLoads();
+	}
+#endif
 #if FEAT_AREC == DYNAREC_JIT
 	aica::arm::recompiler::flush();
 #endif
@@ -1001,7 +1020,7 @@ void Emulator::start()
 
 	memwatch::protect();
 
-	if (config::ThreadedRendering)
+	if (usesCpuThread())
 	{
 		const std::lock_guard<std::mutex> lock(mutex);
 		getSh4Executor()->Start();
@@ -1082,6 +1101,12 @@ void Emulator::vblank()
 {
 	EventManager::event(Event::VBlank);
 	runner.execTasks();
+#ifdef LIBRETRO_FRAME_CLOCK
+	// Request exit, never block inside a scheduler callback. The executor
+	// returns only after all due events have been dispatched and rearmed.
+	sh4_sched_yield();
+	return;
+#endif
 	// Time out if a frame hasn't been rendered for 50 ms
 	if (!config::VblankPacing && sh4_sched_now64() - startTime <= 50_sh4ms)
 		return;
