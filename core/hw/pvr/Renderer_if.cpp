@@ -98,12 +98,14 @@ struct ScreenHistory
 	}
 } screens;
 
-// A reserved, independent screen has resolved its predecessor and will
-// neither mutate the texture cache nor re-read the guest. The producer may
-// hold one raw replacement in that interval, without a second GL command.
+// The producer can hold one raw replacement while the GL worker is busy.
+// With GPU-only RTT the texture destination is the sole changing entry.
 using SceneOwner = std::unique_ptr<TA_context, decltype(&tactx_Recycle)>;
 SceneOwner residentScene{nullptr, tactx_Recycle};
-bool cacheReadOnly = false;
+struct CaptureWindow {
+	bool open = false;
+	BaseTextureCacheData *destination = nullptr;
+} captureWindow;
 
 void retainResidentOnGL()
 {
@@ -209,12 +211,12 @@ void renderTA(TA_context *ctx)
 	// with immutable draw state can then finish on GL while SH4 continues.
 	const auto sent = WorkClock::now();
 	const bool omitted = screen && !pending.reserved;
-	const bool readOnly = std::exchange(cacheReadOnly, false);
+	const auto window = std::exchange(captureWindow, {});
 	if (complete)
 		residentScene.reset();
 	// With the screen still busy we often arrive while the GL worker is
 	// finishing the previous draw. Scan the incoming list on SH4 in parallel.
-	if (omitted && ta_collect_inputs(ctx) && readOnly && renderer->CaptureResident(ctx))
+	if (omitted && ta_collect_inputs(ctx) && window.open && renderer->CaptureResident(ctx, window.destination))
 	{
 		int w, h;
 		getScaledFramebufferSize(rc, w, h);
@@ -222,7 +224,7 @@ void renderTA(TA_context *ctx)
 		rc.framebufferHeight = h;
 		rc.clearFramebuffer = true;
 		residentScene = std::move(owner);
-		cacheReadOnly = true;
+		captureWindow = window;
 		++stats.resident;
 		++fskip;
 		const auto duration = elapsedUs(sent);
@@ -270,7 +272,10 @@ void renderTA(TA_context *ctx)
 				++stats.async;
 			else
 				++stats.asyncTextures;
-			cacheReadOnly = screen && target.reserved;
+			if (screen && target.reserved)
+				captureWindow = {true, nullptr};
+			else if (gpuOnly && !screens.deferred && rc.draw.gpuTarget)
+				captureWindow = {true, rc.draw.gpuTarget};
 			worker.releaseInputs();
 			if (screen && !target.reserved && rc.inputs.captured && renderer->DeferCommands(ctx))
 			{
@@ -317,7 +322,7 @@ void renderScanout(const FramebufferInfo& info)
 		return;
 	worker.run([&] {
 		ScreenReservation target{ std::exchange(pending.reserved, false) };
-		cacheReadOnly = false;
+		captureWindow = {};
 		residentScene.reset();
 		screens.resolve(false);
 		screens = {};
@@ -351,7 +356,7 @@ void rend_worker_wait()
 void rend_worker_barrier()
 {
 	rend_worker_wait();
-	cacheReadOnly = false;
+	captureWindow = {};
 	if (residentScene || screens.deferred)
 		// Before changing renderer options, finish the private color buffer
 		// using the old settings. This never writes the DMA-BUF.
@@ -382,7 +387,7 @@ void rend_worker_reset()
 void rend_invalidate_screen()
 {
 	worker.barrier();
-	cacheReadOnly = false;
+	captureWindow = {};
 	residentScene.reset();
 	screens.drawn = {};
 	screens.pending = {};
@@ -860,7 +865,7 @@ void rend_term_renderer()
 		renderer->Term();
 #ifdef LIBRETRO_FRAME_CLOCK
 		residentScene.reset();
-		cacheReadOnly = false;
+		captureWindow = {};
 		screens = {};
 #endif
 		delete renderer;

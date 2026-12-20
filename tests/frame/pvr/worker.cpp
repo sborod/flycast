@@ -178,6 +178,7 @@ struct TestRenderer final : Renderer
 {
 	unsigned lookups = 0;
 	bool allowResident = false;
+	BaseTextureCacheData *destination = nullptr;
 	unsigned resident = 0;
 	BaseTextureCacheData *GetTexture(TSP, TCW, int) override
 	{
@@ -188,11 +189,12 @@ struct TestRenderer final : Renderer
 	void Term() override {}
 	bool Present() override { std::abort(); }
 	bool CanDeferScreen() const override { return true; }
-	bool CaptureResident(TA_context *ctx) override
+	bool CaptureResident(TA_context *ctx, BaseTextureCacheData *pending) override
 	{
 		checkSH4();
 		if (!allowResident)
 			return false;
+		assert(pending == destination);
 		auto& rc = ctx->rend;
 		assert(rc.inputs.collected && !rc.inputs.captured && rc.inputs.textures.size() == 1);
 		rc.inputs.collected = false;
@@ -221,6 +223,8 @@ struct TestRenderer final : Renderer
 			auto& rc = ctx->rend;
 			assert(!deferred || rc.isRTT);
 			rc.draw.independent = true;
+			if (rc.isRTT)
+				rc.draw.gpuTarget = destination;
 			assert(ta_capture_inputs(ctx));
 			assert(rc.inputs.textures.size() == 1 && rc.inputs.next == 0);
 			trace.emplace_back(Captured, rc.fog_clamp_min.full);
@@ -686,6 +690,36 @@ static void testResidentScene(TestRenderer& gpu)
 	worker.join();
 }
 
+static void testPendingTexture(TestRenderer& gpu)
+{
+	auto worker = startWorker();
+	startRender(0, 30); // leave screen reserved by the DMA reader
+	TextureCacheData texture(TSP{}, TCW{}, 0);
+	gpu.destination = &texture;
+	gpu.allowResident = true;
+	const auto before = gpu.resident;
+	std::promise<void> finish;
+	gpu.resume = finish.get_future();
+	prepareRender(0x1000000, 31);
+	Strip64{}.write(ta_tad);
+	dispatchRender(0);
+	startCaptured(32); // must not wait on or read the pending RTT binding
+	assert(gpu.resident == before + 1);
+	expectTrace({{Captured, 31}});
+	finish.set_value();
+	rend_worker_wait();
+	expectTrace({{Parsed, 31}, {Drawn, 31}, {Recycled, 31}});
+	finishRead();
+	startRender(0x10000, 33, true);
+	expectTrace({{Held, 32}, {Parsed, 32}, {Recycled, 32}});
+	assert(gpu.base == 32 && gpu.patch == 33);
+	gpu.allowResident = false;
+	gpu.destination = nullptr;
+	finishRead();
+	rend_worker_stop();
+	worker.join();
+}
+
 static void testInvalidateCommands(TestRenderer& gpu)
 {
 	enum class Invalidate { Stop, SoftReset, Reset, Load };
@@ -942,6 +976,7 @@ int main()
 	testDeferredCommands(gpu);
 	testGpuTexture(gpu);
 	testResidentScene(gpu);
+	testPendingTexture(gpu);
 	testInvalidateCommands(gpu);
 	tactx_Term();
 	renderer = nullptr;

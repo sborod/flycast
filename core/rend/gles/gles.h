@@ -513,11 +513,17 @@ class GlTextureCache final : public BaseTextureCache<TextureCacheData>
 public:
 #ifdef LIBRETRO_FRAME_CLOCK
 	// No insertion, StrideSel mutation, GL work or custom image handling.
-	// Only legal between the input release of a screen and the next Process.
-	TextureCacheData *resident(TSP tsp, TCW tcw)
+	// Only legal between input release and the next Process.
+	TextureCacheData *resident(TSP tsp, TCW tcw, BaseTextureCacheData *destination)
 	{
 		const auto it = cache.find(textureKey(tsp, tcw, 0));
-		if (it == cache.end() || it->second.NeedsUpdate() || !it->second.texID)
+		if (it == cache.end())
+			return nullptr;
+		// GL will publish this binding before it can consume the new scene.
+		// Capture its stable node address without touching texID or dirty.
+		if (&it->second == destination)
+			return &it->second;
+		if (it->second.NeedsUpdate() || !it->second.texID)
 			return nullptr;
 		if (!it->second.IsPaletted() && it->second.tcw.StrideSel != tcw.StrideSel)
 			return nullptr;
@@ -555,7 +561,7 @@ struct OpenGLRenderer : Renderer
 	void RenderFramebuffer(const FramebufferInfo& info) override;
 #ifdef LIBRETRO_FRAME_CLOCK
 	bool CanDeferScreen() const override { return config::RendererType == RenderType::OpenGL; }
-	bool CaptureResident(TA_context *ctx) override;
+	bool CaptureResident(TA_context *ctx, BaseTextureCacheData *destination) override;
 	void FinishScene(TA_context *ctx) override;
 	bool DeferCommands(TA_context *ctx) noexcept override;
 	void DeferScreen() override;

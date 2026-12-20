@@ -1204,13 +1204,11 @@ bool ta_collect_inputs(TA_context *ctx)
 	const auto& types = TaTypeLut::instance();
 	u32 list = ListType_None;
 	unsigned vertexSize = 0;
-	bool strip = false, polygon = false;
+	bool polygon = false;
 	while (data < end)
 	{
 		const PCW pcw = data->pcw;
 		unsigned size = SZ32;
-		if (strip && pcw.ParaType != ParamType_Vertex_Parameter)
-			return false;
 		switch (pcw.ParaType)
 		{
 		case ParamType_End_Of_List:
@@ -1259,10 +1257,26 @@ bool ta_collect_inputs(TA_context *ctx)
 		case ParamType_Vertex_Parameter:
 			if (!vertexSize)
 				return false;
-			size = vertexSize;
-			// Sprites and modifier volumes do not use polygon strips.
-			strip = polygon && !pcw.EndOfStrip;
-			break;
+			// Consecutive vertices cannot introduce texture dependencies.
+			// Skip whole runs, testing the strip boundary only at a change
+			// of command. A 64-byte vertex has an untyped second half.
+			if (vertexSize == SZ32)
+			{
+				do {
+					++data;
+				} while (data != end && data->pcw.ParaType == ParamType_Vertex_Parameter);
+			}
+			else
+			{
+				do {
+					if (end - data < SZ64)
+						return false;
+					data += SZ64;
+				} while (data != end && data->pcw.ParaType == ParamType_Vertex_Parameter);
+			}
+			if (polygon && !(data - vertexSize)->pcw.EndOfStrip)
+				return false;
+			continue;
 		default:
 			return false;
 		}
@@ -1270,8 +1284,6 @@ bool ta_collect_inputs(TA_context *ctx)
 			return false;
 		data += size;
 	}
-	if (strip)
-		return false;
 	getRegionSettings(0, inputs.region);
 	inputs.collected = true;
 	return true;

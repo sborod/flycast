@@ -88,9 +88,9 @@ struct Renderer
 	// A busy screen can still be the base of a later partial draw. Keep
 	// its parsed scene until it is overwritten or needed by that draw.
 	virtual bool CanDeferScreen() const { return false; }
-	// Producer only, while GL has a read-only screen. If successful all
-	// inputs remain valid until the start of the next GL command.
-	virtual bool CaptureResident(TA_context *) { return false; }
+	// Producer only. GL is sampling the cache, with at most one pending
+	// texture destination. Its binding must not be read until GL is idle.
+	virtual bool CaptureResident(TA_context *, BaseTextureCacheData *) { return false; }
 	virtual void FinishScene(TA_context *) {}
 	// On success the renderer owns the context until ResolveScreen (including
 	// discard). On rejection or exception the caller still owns it.

@@ -1090,7 +1090,7 @@ void OpenGLRenderer::captureDrawState(TA_context *ctx)
 	}
 }
 
-bool OpenGLRenderer::CaptureResident(TA_context *ctx)
+bool OpenGLRenderer::CaptureResident(TA_context *ctx, BaseTextureCacheData *destination)
 {
 	// The outstanding GL draw only samples the cache. Any upload, table
 	// change or loader activity requires the usual exclusive Process path.
@@ -1103,7 +1103,7 @@ bool OpenGLRenderer::CaptureResident(TA_context *ctx)
 	auto& inputs = ctx->rend.inputs;
 	for (auto& t : inputs.textures)
 	{
-		t.handle = TexCache.resident(t.tsp, t.tcw);
+		t.handle = TexCache.resident(t.tsp, t.tcw, destination);
 		if (!t.handle)
 			return false;
 	}
