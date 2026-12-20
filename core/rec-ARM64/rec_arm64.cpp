@@ -99,6 +99,7 @@ static DynaCode *linkBlockBranchStub;
 static DynaCode *linkBlockNextStub;
 static DynaCode *writeStoreQueue32;
 static DynaCode *writeStoreQueue64;
+static DynaCode *read32FromReg[W26 - W19 + 1];
 
 static void jitWriteProtect(Sh4CodeBuffer &codeBuffer, bool enable)
 {
@@ -1124,7 +1125,7 @@ public:
 		return MemOperand(x28, offset);
 	}
 
-	void GenReadMemorySlow(u32 size, unsigned rt = 0, bool fp = false)
+	void GenReadMemorySlow(u32 size, unsigned rt = 0, bool fp = false, unsigned addressReg = 0)
 	{
 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
 
@@ -1139,7 +1140,10 @@ public:
 			break;
 
 		case 4:
-			GenCallRuntime(addrspace::read32);
+			if (addressReg)
+				GenCall(read32FromReg[addressReg - W19]);
+			else
+				GenCallRuntime(addrspace::read32);
 			break;
 
 		case 8:
@@ -1671,6 +1675,17 @@ public:
 		Str(x1, MemOperand(x28, x0));
 		Ret();
 
+		// A faulting register-based LDR still has the full address, even
+		// when it aliases the destination. Supply it to read32 on the slow
+		// path only. The tail branch keeps LR pointing at the result move.
+		if (useMemBase)
+			for (unsigned reg = W19; reg <= W26; ++reg)
+			{
+				read32FromReg[reg - W19] = GetCursorAddress<DynaCode *>();
+				Mov(w0, Register(reg, 32));
+				GenBranchRuntime(addrspace::read32);
+			}
+
 		FinalizeCode();
 		codeBuffer.advance(GetBuffer()->GetSizeInBytes());
 
@@ -1810,17 +1825,23 @@ private:
 		if (GenReadMemoryImmediate(op))
 			return;
 
-		GenMemAddr(op, &w0);
+		const bool fast = optimise && addrspace::virtmemEnabled();
+		// GenMemAddr can return an allocated source directly for @Rn.
+		// Computed addresses, translations and ordinary calls still use w0.
+		const bool registerAddress = fast && useMemBase && op.size == 4 && !mmu_enabled();
+		const Register& address = GenMemAddr(op, registerAddress ? nullptr : &w0);
 		genMmuLookup(op, 0);
 
-		// Keep the full address in w0 until the load succeeds, so a fault
-		// can still be rewritten as a normal call with one argument.
 		const bool direct = useMemBase && op.size <= 4
 				&& (regalloc.IsAllocg(op.rd) || (op.size == 4 && regalloc.IsAllocf(op.rd)));
-		if (!optimise || !GenReadMemoryFast(op, direct))
+		if (!fast)
 			GenReadMemorySlow(op.size);
-		else if (direct)
-			return;
+		else
+		{
+			GenReadMemoryFast(op, direct, address);
+			if (direct)
+				return;
+		}
 
 		if (op.size < 8)
 			host_reg_to_shil_param(op.rd, w0);
@@ -1957,16 +1978,13 @@ private:
 		return true;
 	}
 
-	bool GenReadMemoryFast(const shil_opcode& op, bool direct)
+	void GenReadMemoryFast(const shil_opcode& op, bool direct, const Register& address)
 	{
 		// Direct memory access. Need to handle SIGSEGV and rewrite block as needed. See rewrite()
-		if (!addrspace::virtmemEnabled())
-			return false;
-
 		Instruction *start_instruction = GetCursorAddress<Instruction *>();
 
 		const Register& base = useMemBase ? x27 : x28;
-		Ubfx(x1, x0, 0, 29);
+		Ubfx(x1, address.X(), 0, 29);
 		if (!useMemBase)
 			Add(x1, x1, sizeof(Sh4Context), LeaveFlags);
 
@@ -1993,8 +2011,6 @@ private:
 			break;
 		}
 		EnsureCodeSize(start_instruction, memSlots);
-
-		return true;
 	}
 
 	void GenWriteMemory(const shil_opcode& op, size_t opid, bool optimise)
@@ -2472,10 +2488,29 @@ public:
 			jitWriteProtect(*codeBuffer, true);
 			return false;
 		}
-		u32 *code_rewrite = code_ptr - (rn == 27 ? 1 : 2);
+		const unsigned prefix = rn == 27 ? 1 : 2;
+		if ((u8 *)code_ptr < (u8 *)codeBuffer->getBase() + prefix * sizeof(u32))
+		{
+			jitWriteProtect(*codeBuffer, true);
+			return false;
+		}
+		u32 *code_rewrite = code_ptr - prefix;
+		unsigned addressReg = 0;
+		if (is_read && useMemBase && size == 4)
+		{
+			// Only the UBFX x1, xN, #0, #29 emitted by GenReadMemoryFast
+			// identifies a source register in the two-instruction layout.
+			addressReg = (*code_rewrite >> 5) & 31;
+			if ((*code_rewrite & ~0x3e0u) != 0xd3407001 || ((armv8_op >> 16) & 31) != 1
+					|| (addressReg != 0 && (addressReg < W19 || addressReg > W26)))
+			{
+				jitWriteProtect(*codeBuffer, true);
+				return false;
+			}
+		}
 		Arm64Assembler *assembler = new Arm64Assembler(*sh4ctx, *codeBuffer, code_rewrite);
 		if (is_read)
-			assembler->GenReadMemorySlow(size, rt, fp);
+			assembler->GenReadMemorySlow(size, rt, fp, addressReg);
 		else if (!is_read && size >= 4 && (context.x0 >> 26) == 0x38)
 			assembler->GenWriteStoreQueue(size);
 		else

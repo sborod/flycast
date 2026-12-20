@@ -8,6 +8,7 @@
 #include <csignal>
 #include <memory>
 #include <random>
+#include <utility>
 #include <vector>
 #include "emulator.h"
 #include "hw/sh4/dyna/ngen.h"
@@ -287,6 +288,34 @@ TEST_F(Arm64DynarecTest, AliasedLoadRewrite)
 		execute();
 		EXPECT_EQ(expected, Sh4cntx.r[1]);
 		EXPECT_EQ(expected, Sh4cntx.r[2]);
+	}
+}
+
+TEST_F(Arm64DynarecTest, ReadAddressesAcrossRewrite)
+{
+	// MOV.L @R1,R0; MOV.L @R2,R3; MOV.L @R4+,R5; MOV.L @(4,R6),R7.
+	// Alternate between several live source registers and a computed address.
+	load({0x6012, 0x6322, 0x6546, 0x5761});
+	constexpr u32 ram = 0x8c100000;
+	constexpr u32 id = 0xa05f8000;
+	constexpr u32 qacr = 0xff000038;
+	addrspace::write32(ram, 0x1234fedc);
+	addrspace::write32(ram + 4, 0xabcdef98);
+	for (const auto& [a, b] : {std::pair{ram, ram + 4}, std::pair{id, qacr},
+			std::pair{qacr, id}, std::pair{ram + 4, ram}})
+	{
+		const u32 x = addrspace::read32(a), y = addrspace::read32(b);
+		Sh4cntx.r[1] = Sh4cntx.r[4] = a;
+		Sh4cntx.r[2] = b;
+		Sh4cntx.r[6] = b - 4;
+		execute();
+		EXPECT_EQ(a, Sh4cntx.r[1]);
+		EXPECT_EQ(b, Sh4cntx.r[2]);
+		EXPECT_EQ(x, Sh4cntx.r[0]);
+		EXPECT_EQ(y, Sh4cntx.r[3]);
+		EXPECT_EQ(a + 4, Sh4cntx.r[4]);
+		EXPECT_EQ(x, Sh4cntx.r[5]);
+		EXPECT_EQ(y, Sh4cntx.r[7]);
 	}
 }
 
