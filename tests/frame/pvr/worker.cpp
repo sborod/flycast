@@ -259,7 +259,8 @@ struct TestRenderer final : Renderer
 		checkGL();
 		if (ctx != commands.get())
 		{
-			assert(ctx == current);
+			assert(ctx == current || allowResident);
+			current = ctx;
 			waitForSH4();
 		}
 		auto& rc = ctx->rend;
@@ -720,6 +721,72 @@ static void testPendingTexture(TestRenderer& gpu)
 	worker.join();
 }
 
+static void testScreenAfterTexture(TestRenderer& gpu)
+{
+	auto worker = startWorker();
+	TextureCacheData texture(TSP{}, TCW{}, 0);
+	gpu.destination = &texture;
+	gpu.allowResident = true;
+	rend_take_work_stats();
+	for (bool busy : {true, false})
+	{
+		const auto before = gpu.rtt;
+		std::promise<void> finish;
+		if (busy)
+			gpu.resume = finish.get_future();
+		prepareRender(0x1000000, 40);
+		Strip64{}.write(ta_tad);
+		dispatchRender(0);
+		if (!busy)
+			rend_worker_wait();
+		startCaptured(41);
+		if (busy)
+		{
+			// The screen holds a reservation but cannot read the binding yet.
+			assert(gpu.rtt == before && slot == Slot::Reserved);
+			finish.set_value();
+		}
+		rend_worker_wait();
+		expectTrace({{Captured, 40}, {Parsed, 40}, {Drawn, 40}, {Recycled, 40},
+				{Parsed, 41}, {Drawn, 41}, {Recycled, 41}});
+		assert(gpu.sampled == before + 1 && gpu.base == 41);
+		finishRead();
+	}
+	const auto stats = rend_take_work_stats();
+	assert(stats.afterTexture == 2 && stats.asyncTextures == 2 && !stats.omitted);
+	gpu.allowResident = false;
+	gpu.destination = nullptr;
+	rend_worker_stop();
+	worker.join();
+}
+
+static void testFailedTexture()
+{
+	FrameWorker gate;
+	gate.reset();
+	std::promise<void> release;
+	auto result = release.get_future();
+	std::thread consumer([&] {
+		try {
+			gate.step();
+			std::abort();
+		} catch (const RendererException&) {}
+	});
+	gate.run([&] {
+		gate.releaseInputs();
+		result.get();
+		throw RendererException("failed texture");
+	});
+	auto lease = std::make_shared<int>();
+	std::weak_ptr<int> reservation = lease;
+	gate.finishWithScreen([owner = std::move(lease)] { std::abort(); });
+	assert(!reservation.expired());
+	release.set_value();
+	gate.barrier();
+	assert(reservation.expired() && !gate.running());
+	consumer.join();
+}
+
 static void testInvalidateCommands(TestRenderer& gpu)
 {
 	enum class Invalidate { Stop, SoftReset, Reset, Load };
@@ -977,6 +1044,8 @@ int main()
 	testGpuTexture(gpu);
 	testResidentScene(gpu);
 	testPendingTexture(gpu);
+	testScreenAfterTexture(gpu);
+	testFailedTexture();
 	testInvalidateCommands(gpu);
 	tactx_Term();
 	renderer = nullptr;

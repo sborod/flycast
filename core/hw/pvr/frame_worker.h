@@ -64,6 +64,28 @@ public:
 		changed.notify_all();
 	}
 
+	// A fully captured screen can follow its GPU-only texture pass. It
+	// owns the sole reservation and borrows nothing from the caller. A
+	// barrier covers both parts, even if the first finishes during capture.
+	void finishWithScreen(std::function<void()> screen)
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if (stopped)
+			return;
+		assert(!continuation);
+		if (command)
+		{
+			assert(claimed && released);
+			continuation = std::move(screen);
+		}
+		else
+		{
+			released = false;
+			command = std::move(screen);
+			changed.notify_all();
+		}
+	}
+
 	bool step()
 	{
 		std::unique_lock<std::mutex> lock(mutex);
@@ -89,13 +111,21 @@ private:
 	void finish()
 	{
 		claimed = false;
-		command = nullptr;
+		if (continuation && !stopped)
+		{
+			released = false;
+			command = std::move(continuation);
+		}
+		else
+			command = nullptr;
+		continuation = nullptr;
 		changed.notify_all();
 	}
 
 	std::mutex mutex;
 	std::condition_variable changed;
 	std::function<void()> command;
+	std::function<void()> continuation;
 	bool released = false;
 	bool claimed = false;
 	bool stopped = true;

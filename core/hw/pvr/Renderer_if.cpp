@@ -141,6 +141,33 @@ struct ScreenReservation
 	}
 };
 
+void presentAfterTexture(SceneOwner owner, ScreenReservation& pending)
+{
+	// The draw cannot outlive its context, and cancellation returns the
+	// screen even if the texture pass throws before the draw is claimed.
+	struct Draw {
+		SceneOwner scene{nullptr, tactx_Recycle};
+		ScreenReservation screen;
+		float aspect;
+	};
+	auto draw = std::make_shared<Draw>();
+	draw->aspect = getOutputFramebufferAspectRatio();
+	draw->scene = std::move(owner);
+	draw->screen.reserved = std::exchange(pending.reserved, false);
+	++FrameCount;
+	worker.finishWithScreen([draw = std::move(draw)] {
+		auto& rc = draw->scene->rend;
+		screens.resolve(false); // captured complete replacement
+		retro_resize_renderer(rc.framebufferWidth, rc.framebufferHeight, draw->aspect);
+		renderer->FinishScene(draw->scene.get());
+		if (!renderer->Render())
+			throw RendererException("Framebuffer render failed after RTT");
+		screens.drawn = {rc.fb_W_SOF1, rc.framebufferWidth, rc.framebufferHeight,
+				rc.fb_W_LINESTRIDE, rc.fb_W_CTRL.fb_packmode};
+		draw->screen.submit();
+	});
+}
+
 bool fullScreen(const rend_context& ctx)
 {
 	// Require a complete, unscaled field and an opaque background covering
@@ -216,20 +243,31 @@ void renderTA(TA_context *ctx)
 		residentScene.reset();
 	// With the screen still busy we often arrive while the GL worker is
 	// finishing the previous draw. Scan the incoming list on SH4 in parallel.
-	if (omitted && ta_collect_inputs(ctx) && window.open && renderer->CaptureResident(ctx, window.destination))
+	const bool afterTexture = complete && pending.reserved && window.destination;
+	if ((omitted || afterTexture) && ta_collect_inputs(ctx) && (window.open || afterTexture)
+			&& renderer->CaptureResident(ctx, window.destination))
 	{
 		int w, h;
 		getScaledFramebufferSize(rc, w, h);
 		rc.framebufferWidth = w;
 		rc.framebufferHeight = h;
 		rc.clearFramebuffer = true;
-		residentScene = std::move(owner);
-		captureWindow = window;
-		++stats.resident;
-		++fskip;
+		if (afterTexture)
+		{
+			presentAfterTexture(std::move(owner), pending);
+			++stats.afterTexture;
+		}
+		else
+		{
+			residentScene = std::move(owner);
+			captureWindow = window;
+			++stats.resident;
+			++fskip;
+		}
 		const auto duration = elapsedUs(sent);
 		stats.collectUs += duration;
-		stats.omittedUs += duration;
+		if (omitted)
+			stats.omittedUs += duration;
 		stats.commandUs += duration;
 		return;
 	}
@@ -274,8 +312,8 @@ void renderTA(TA_context *ctx)
 				++stats.asyncTextures;
 			if (screen && target.reserved)
 				captureWindow = {true, nullptr};
-			else if (gpuOnly && !screens.deferred && rc.draw.gpuTarget)
-				captureWindow = {true, rc.draw.gpuTarget};
+			else if (gpuOnly && rc.draw.gpuTarget)
+				captureWindow = {!screens.deferred, rc.draw.gpuTarget};
 			worker.releaseInputs();
 			if (screen && !target.reserved && rc.inputs.captured && renderer->DeferCommands(ctx))
 			{

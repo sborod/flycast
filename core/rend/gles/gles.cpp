@@ -1175,6 +1175,7 @@ void OpenGLRenderer::Process(TA_context* ctx)
 #ifdef LIBRETRO_FRAME_CLOCK
 void OpenGLRenderer::FinishScene(TA_context *ctx)
 {
+	gl.rendContext = &ctx->rend;
 	if (ctx->rend.inputs.captured)
 		ta_parse(ctx, gl.prim_restart_fixed_supported || gl.prim_restart_supported);
 }
