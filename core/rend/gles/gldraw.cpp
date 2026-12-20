@@ -137,7 +137,13 @@ void SetGPState(const PolyParam* gp,u32 cflip=0)
 
 	Rect clip_rect;
 	TileClipping clipmode = setTileClip(gp->tileclip, clip_rect);
+#ifdef LIBRETRO_FRAME_CLOCK
+	auto *entry = static_cast<TextureCacheData *>(gp->texture);
+	const auto binding = entry ? entry->binding(gl.rendContext->draw.deferred) : TextureCacheData::Binding{};
+	const auto *texture = entry ? &binding : nullptr;
+#else
 	TextureCacheData *texture = (TextureCacheData *)gp->texture;
+#endif
 	int gpuPalette = texture == nullptr || !texture->gpuPalette ? 0
 			: gp->tsp.FilterMode + 1;
 	if (gpuPalette != 0)

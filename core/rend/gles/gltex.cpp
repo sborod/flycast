@@ -130,6 +130,9 @@ void TextureCacheData::UploadToGPUGl4(int width, int height, const u8 *temp_tex_
 
 void TextureCacheData::UploadToGPU(int width, int height, const u8 *temp_tex_buffer, bool mipmapped, bool mipmapsIncluded)
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	detachRetained();
+#endif
 	((*this).*uploadToGpu)(width, height, temp_tex_buffer, mipmapped, mipmapsIncluded);
 	glCheck();
 }
@@ -146,6 +149,10 @@ void TextureCacheData::setUploadToGPUFlavor()
 
 bool TextureCacheData::Delete()
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	if (retained)
+		return false;
+#endif
 	if (!BaseTextureCacheData::Delete())
 		return false;
 
@@ -276,6 +283,9 @@ void ReadRTTBuffer()
 		if (wpo2 <= 1024 && hpo2 <= 1024)
 		{
 			TextureCacheData *texture_data = TexCache.getRTTexture(tex_addr, fb_packmode, wpo2, hpo2);
+#ifdef LIBRETRO_FRAME_CLOCK
+			texture_data->detachRetained();
+#endif
 			glcache.DeleteTextures(1, &texture_data->texID);
 			texture_data->texID = gl.rtt.framebuffer->detachTexture();
 			// not allocated by glTexStorage2D
@@ -283,6 +293,10 @@ void ReadRTTBuffer()
 			texture_data->dirty = 0;
 			texture_data->unprotectVRam();
 		}
+#ifdef LIBRETRO_FRAME_CLOCK
+		else
+			throw RendererException("RTT exceeds the texture cache dimensions");
+#endif
 	}
 	glBindFramebuffer(GL_FRAMEBUFFER, gl.ofbo.origFbo);
 }
@@ -300,6 +314,9 @@ BaseTextureCacheData *OpenGLRenderer::GetTexture(TSP tsp, TCW tcw, int area)
 	}
 	else if (tf->IsCustomTextureAvailable())
 	{
+#ifdef LIBRETRO_FRAME_CLOCK
+		tf->detachRetained();
+#endif
 		TexCache.DeleteLater(tf->texID);
 		tf->texID = 0;
 		tf->CheckCustomTexture();

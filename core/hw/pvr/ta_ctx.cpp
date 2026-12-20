@@ -9,13 +9,15 @@
 #include <mutex>
 #include <vector>
 
+#ifndef LIBRETRO_FRAME_CLOCK
 extern u32 fskip;
 static int RenderCount;
+static void tactx_Recycle(TA_context* ctx);
+#endif
 
 TA_context* ta_ctx;
 tad_context ta_tad;
 
-static void tactx_Recycle(TA_context* ctx);
 static TA_context *tactx_Find(u32 addr, bool allocnew = false);
 
 void SetCurrentTARC(u32 addr)
@@ -44,6 +46,7 @@ void SetCurrentTARC(u32 addr)
 	}
 }
 
+#ifndef LIBRETRO_FRAME_CLOCK
 static TA_context* rqueue;
 // Completion can race with the next submission. Always check the slot under
 // the same lock, even when the previous frame has already notified us.
@@ -117,6 +120,7 @@ void FinishRender(TA_context* ctx)
 	if (ctx != nullptr)
 		tactx_Recycle(ctx);
 }
+#endif
 
 static std::mutex mtx_pool;
 using Lock = std::lock_guard<std::mutex>;
@@ -142,7 +146,10 @@ TA_context *tactx_Alloc()
 	return ctx;
 }
 
-static void tactx_Recycle(TA_context* ctx)
+#ifndef LIBRETRO_FRAME_CLOCK
+static
+#endif
+void tactx_Recycle(TA_context* ctx)
 {
 #ifdef FLYCAST_TEST_FILES
 	extern void onRenderContextRecycle(TA_context *);
@@ -215,6 +222,10 @@ TA_context *tactx_Pop(u32 addr)
 
 void tactx_Term()
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	// A soft PVR reset also ends the lifetime of the old screen base.
+	rend_invalidate_screen();
+#endif
 	if (ta_ctx != nullptr)
 		SetCurrentTARC(TACTX_NONE);
 

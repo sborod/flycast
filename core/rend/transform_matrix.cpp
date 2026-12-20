@@ -92,6 +92,14 @@ void TransformMatrix::CalcMatrices(const rend_context *renderingContext, int wid
 	this->renderingContext = renderingContext;
 
 	int w, h;
+#ifdef LIBRETRO_FRAME_CLOCK
+	if (renderingContext->draw.deferred)
+	{
+		w = renderingContext->draw.viewport.x;
+		h = renderingContext->draw.viewport.y;
+	}
+	else
+#endif
 	getPvrFramebufferSize(*renderingContext, w, h);
 	dcViewport.x = (float)w;
 	dcViewport.y = (float)h;
@@ -358,6 +366,11 @@ void getDCFramebufferReadSize(const FramebufferInfo& info, int& width, int& heig
 	if (info.spg_control.interlace && width == modulus && info.fb_r_sof2 == info.fb_r_sof1 + width * bpp)
 		// Typical case alternating even and odd lines -> take the whole buffer at once
 		height *= 2;
+#ifdef LIBRETRO_FRAME_CLOCK
+	else if (!info.spg_control.interlace && info.fb_r_ctrl.vclk_div == 0)
+		// Match ReadFramebuffer's non-interlaced 15 kHz scanout.
+		height = std::min(height, 240);
+#endif
 }
 
 void getWindowboxDimensions(int outwidth, int outheight, float renderAR, int& dx, int& dy, bool rotate)

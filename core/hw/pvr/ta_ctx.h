@@ -262,6 +262,18 @@ struct rend_context
 	
 	RGBAColor fog_clamp_min;
 	RGBAColor fog_clamp_max;
+#ifdef LIBRETRO_FRAME_CLOCK
+	// Inputs still needed to draw a previously processed screen into the
+	// GLES postprocessor's color buffer. Output shifting happens at scanout.
+	struct DrawState {
+		RGBColor fogVert, fogRam;
+		FOG_DENSITY_type fogDensity;
+		VO_BORDER_COL_type border;
+		u32 shadowScale, alphaRef;
+		glm::ivec2 viewport;
+		bool deferred;
+	} draw{};
+#endif
 
 	std::vector<Vertex> verts;
 	std::vector<u32> idx;
@@ -392,9 +404,13 @@ TA_context *tactx_Alloc();
 #define TACTX_NONE (0xFFFFFFFF)
 
 void SetCurrentTARC(u32 addr);
+#ifdef LIBRETRO_FRAME_CLOCK
+void tactx_Recycle(TA_context* ctx);
+#else
 bool QueueRender(TA_context* ctx);
 TA_context* DequeueRender();
 void FinishRender(TA_context* ctx);
+#endif
 
 //must be moved to proper header
 void FillBGP(TA_context* ctx);

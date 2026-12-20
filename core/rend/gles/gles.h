@@ -12,6 +12,9 @@
 #endif
 
 #include <unordered_map>
+#ifdef LIBRETRO_FRAME_CLOCK
+#include <optional>
+#endif
 #include <glm/glm.hpp>
 
 #ifndef GL_TEXTURE_MAX_ANISOTROPY
@@ -463,9 +466,42 @@ public:
 	void UploadToGPU(int width, int height, const u8 *temp_tex_buffer, bool mipmapped, bool mipmapsIncluded = false) override;
 	bool Delete() override;
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	// A deferred screen pins the cache entry and the GL name it sampled.
+	// An intervening upload/RTT can replace the live name without changing
+	// that screen. Only the GL worker accesses these bindings.
+	struct Binding {
+		GLuint texID;
+		u16 width, height;
+		bool gpuPalette, mipmapped;
+		bool IsMipmapped() const { return mipmapped; }
+	};
+	Binding binding(bool deferred)
+	{
+		if (deferred)
+			return *retained;
+		return { texID, width, height, gpuPalette, IsMipmapped() };
+	}
+	void retain() { retained = binding(false); }
+	void detachRetained()
+	{
+		if (retained && texID == retained->texID)
+			texID = 0;
+	}
+	void release()
+	{
+		if (retained && texID != retained->texID)
+			glcache.DeleteTextures(1, &retained->texID);
+		retained.reset();
+	}
+#endif
+
 	static void setUploadToGPUFlavor();
 
 private:
+#ifdef LIBRETRO_FRAME_CLOCK
+	std::optional<Binding> retained;
+#endif
 	void UploadToGPUGl2(int width, int height, const u8 *temp_tex_buffer, bool mipmapped, bool mipmapsIncluded);
 	void UploadToGPUGl4(int width, int height, const u8 *temp_tex_buffer, bool mipmapped, bool mipmapsIncluded);
 
@@ -504,6 +540,11 @@ struct OpenGLRenderer : Renderer
 	bool Render() override;
 
 	void RenderFramebuffer(const FramebufferInfo& info) override;
+#ifdef LIBRETRO_FRAME_CLOCK
+	bool CanDeferScreen() const override { return config::RendererType == RenderType::OpenGL; }
+	void DeferScreen() override;
+	void ResolveScreen(bool draw) override;
+#endif
 
 	bool RenderLastFrame() override
 	{
@@ -555,6 +596,10 @@ protected:
 	void drawOSD();
 
 private:
+#ifdef LIBRETRO_FRAME_CLOCK
+	rend_context deferred{};
+	GLuint retainedFog = 0, retainedPalette = 0;
+#endif
 	bool renderFrame(int width, int height);
 
 protected:
