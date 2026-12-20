@@ -98,6 +98,27 @@ struct ScreenHistory
 	}
 } screens;
 
+// A reserved, independent screen has resolved its predecessor and will
+// neither mutate the texture cache nor re-read the guest. The producer may
+// hold one raw replacement in that interval, without a second GL command.
+using SceneOwner = std::unique_ptr<TA_context, decltype(&tactx_Recycle)>;
+SceneOwner residentScene{nullptr, tactx_Recycle};
+bool cacheReadOnly = false;
+
+void retainResidentOnGL()
+{
+	if (!residentScene)
+		return;
+	const auto& rc = residentScene->rend;
+	verify(!screens.deferred);
+	if (!renderer->DeferCommands(residentScene.get()))
+		throw RendererException("Renderer rejected captured screen");
+	residentScene.release();
+	screens.pending = {rc.fb_W_SOF1, rc.framebufferWidth, rc.framebufferHeight,
+			rc.fb_W_LINESTRIDE, rc.fb_W_CTRL.fb_packmode};
+	screens.deferred = true;
+}
+
 // Only the frontend reserves. Transfer cancellation to GL as soon as the
 // command is claimed: a failed draw may itself need a fence. If the worker
 // stops before claiming, the frontend cancels the untouched reservation.
@@ -159,7 +180,7 @@ bool fullScreen(const rend_context& ctx)
 void renderTA(TA_context *ctx)
 {
 	// Keep the full nextContext chain alive through Process and Render.
-	std::unique_ptr<TA_context, decltype(&tactx_Recycle)> owner(ctx, tactx_Recycle);
+	SceneOwner owner(ctx, tactx_Recycle);
 	rend_context& rc = ctx->rend;
 	const bool screen = !rc.isRTT && !config::EmulateFramebuffer;
 	if (!worker.running() || (screen && !rend_is_enabled()))
@@ -188,10 +209,28 @@ void renderTA(TA_context *ctx)
 	// with immutable draw state can then finish on GL while SH4 continues.
 	const auto sent = WorkClock::now();
 	const bool omitted = screen && !pending.reserved;
+	const bool readOnly = std::exchange(cacheReadOnly, false);
+	if (complete)
+		residentScene.reset();
 	// With the screen still busy we often arrive while the GL worker is
 	// finishing the previous draw. Scan the incoming list on SH4 in parallel.
-	if (omitted)
-		ta_collect_inputs(ctx);
+	if (omitted && ta_collect_inputs(ctx) && readOnly && renderer->CaptureResident(ctx))
+	{
+		int w, h;
+		getScaledFramebufferSize(rc, w, h);
+		rc.framebufferWidth = w;
+		rc.framebufferHeight = h;
+		rc.clearFramebuffer = true;
+		residentScene = std::move(owner);
+		cacheReadOnly = true;
+		++stats.resident;
+		++fskip;
+		const auto duration = elapsedUs(sent);
+		stats.collectUs += duration;
+		stats.omittedUs += duration;
+		stats.commandUs += duration;
+		return;
+	}
 	const auto dispatch = WorkClock::now();
 	stats.collectUs += elapsedUs(sent);
 	worker.run([ctx, screen, complete, &pending, &owner, dispatch] {
@@ -199,6 +238,8 @@ void renderTA(TA_context *ctx)
 		decltype(owner) lifetime(nullptr, tactx_Recycle);
 		auto& rc = ctx->rend;
 		ScreenReservation target{ std::exchange(pending.reserved, false) };
+		// Pin the old bindings before any RTT, cleanup or texture upload.
+		retainResidentOnGL();
 		int w, h;
 		getScaledFramebufferSize(rc, w, h);
 		rc.framebufferWidth = w;
@@ -229,6 +270,7 @@ void renderTA(TA_context *ctx)
 				++stats.async;
 			else
 				++stats.asyncTextures;
+			cacheReadOnly = screen && target.reserved;
 			worker.releaseInputs();
 			if (screen && !target.reserved && rc.inputs.captured && renderer->DeferCommands(ctx))
 			{
@@ -275,6 +317,8 @@ void renderScanout(const FramebufferInfo& info)
 		return;
 	worker.run([&] {
 		ScreenReservation target{ std::exchange(pending.reserved, false) };
+		cacheReadOnly = false;
+		residentScene.reset();
 		screens.resolve(false);
 		screens = {};
 		int w, h;
@@ -307,10 +351,14 @@ void rend_worker_wait()
 void rend_worker_barrier()
 {
 	rend_worker_wait();
-	if (screens.deferred)
+	cacheReadOnly = false;
+	if (residentScene || screens.deferred)
 		// Before changing renderer options, finish the private color buffer
 		// using the old settings. This never writes the DMA-BUF.
-		worker.run([] { screens.resolve(true); });
+		worker.run([] {
+			retainResidentOnGL();
+			screens.resolve(true);
+		});
 }
 
 void rend_worker_stop()
@@ -334,6 +382,8 @@ void rend_worker_reset()
 void rend_invalidate_screen()
 {
 	worker.barrier();
+	cacheReadOnly = false;
+	residentScene.reset();
 	screens.drawn = {};
 	screens.pending = {};
 }
@@ -809,6 +859,8 @@ void rend_term_renderer()
 	{
 		renderer->Term();
 #ifdef LIBRETRO_FRAME_CLOCK
+		residentScene.reset();
+		cacheReadOnly = false;
 		screens = {};
 #endif
 		delete renderer;

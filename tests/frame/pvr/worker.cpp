@@ -91,7 +91,7 @@ static void expectTrace(const SceneTrace& expected)
 
 void onRenderContextRecycle(TA_context *ctx)
 {
-	if (ctx->rend.draw.independent)
+	if (ctx->rend.draw.independent && std::this_thread::get_id() == glThread)
 	{
 		checkGL();
 		if (!ctx->rend.draw.deferred && !ctx->rend.isRTT)
@@ -177,6 +177,8 @@ static void finishRead()
 struct TestRenderer final : Renderer
 {
 	unsigned lookups = 0;
+	bool allowResident = false;
+	unsigned resident = 0;
 	BaseTextureCacheData *GetTexture(TSP, TCW, int) override
 	{
 		++lookups;
@@ -186,6 +188,19 @@ struct TestRenderer final : Renderer
 	void Term() override {}
 	bool Present() override { std::abort(); }
 	bool CanDeferScreen() const override { return true; }
+	bool CaptureResident(TA_context *ctx) override
+	{
+		checkSH4();
+		if (!allowResident)
+			return false;
+		auto& rc = ctx->rend;
+		assert(rc.inputs.collected && !rc.inputs.captured && rc.inputs.textures.size() == 1);
+		rc.inputs.collected = false;
+		rc.inputs.captured = true;
+		rc.draw.independent = true;
+		++resident;
+		return true;
+	}
 	TA_context *current = nullptr;
 	std::unique_ptr<TA_context, decltype(&tactx_Recycle)> commands{nullptr, tactx_Recycle};
 	std::future<void> resume;
@@ -225,7 +240,7 @@ struct TestRenderer final : Renderer
 	bool DeferCommands(TA_context *ctx) override
 	{
 		checkGL();
-		assert(current == ctx && !commands && !deferred);
+		assert((current == ctx || allowResident) && !commands && !deferred);
 		waitForSH4();
 		assert(ctx->rend.inputs.captured && ctx->rend.render_passes.empty());
 		ctx->rend.draw.deferred = true;
@@ -634,6 +649,43 @@ static void testGpuTexture(TestRenderer& gpu)
 	worker.join();
 }
 
+static void testResidentScene(TestRenderer& gpu)
+{
+	auto worker = startWorker();
+	rend_take_work_stats();
+	gpu.allowResident = true;
+	startCaptured(20);
+	rend_worker_wait();
+	expectTrace({{Captured, 20}, {Parsed, 20}, {Drawn, 20}, {Recycled, 20}});
+	const auto before = gpu.lookups;
+	startCaptured(21);
+	rend_worker_wait(); // A save preserves the raw scene and does not pin it.
+	assert(gpu.resident == 1 && !gpu.commands && gpu.lookups == before);
+	prepareRender(0x10000, 22);
+	Strip64{}.write(ta_tad);
+	dispatchRender(1); // replaced 21 before the renderer needed it
+	assert(gpu.resident == 2);
+	startRender(0x1000000, 0); // pin 22 before the RTT replaces any binding
+	expectTrace({{Held, 22}});
+	assert(gpu.commands && gpu.lookups == before);
+	finishRead();
+	startCaptured(23, true);
+	rend_worker_wait();
+	expectTrace({{Parsed, 22}, {Recycled, 22}, {Captured, 23}, {Parsed, 23}, {Drawn, 23}, {Recycled, 23}});
+	assert(gpu.base == 22 && gpu.patch == 23 && gpu.lookups == before + 1);
+	startCaptured(24);
+	assert(gpu.resident == 3);
+	const auto recycled = recycledSH4;
+	rend_invalidate_screen();
+	assert(recycledSH4 == recycled + 1 && !gpu.commands);
+	finishRead();
+	auto stats = rend_take_work_stats();
+	assert(stats.resident == 3 && stats.omitted == 3 && stats.screens == 5);
+	gpu.allowResident = false;
+	rend_worker_stop();
+	worker.join();
+}
+
 static void testInvalidateCommands(TestRenderer& gpu)
 {
 	enum class Invalidate { Stop, SoftReset, Reset, Load };
@@ -889,6 +941,7 @@ int main()
 	testStrip64AndRecovery(gpu);
 	testDeferredCommands(gpu);
 	testGpuTexture(gpu);
+	testResidentScene(gpu);
 	testInvalidateCommands(gpu);
 	tactx_Term();
 	renderer = nullptr;

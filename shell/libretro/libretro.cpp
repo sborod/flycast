@@ -4001,6 +4001,11 @@ void fatal_error(const char* text, ...)
 
 static bool retro_set_eject_state(bool ejected)
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	// Changing discs can change rendering overrides, including RTT writeback.
+	std::lock_guard<std::mutex> guard(mtx_serialization);
+	lr::video::beforeOptionChange();
+#endif
 	disc_tray_open = ejected;
 	if (ejected)
 	{
@@ -4010,7 +4015,7 @@ static bool retro_set_eject_state(bool ejected)
 	else
 	{
 		try {
-			emu.insertGdrom(disk_paths[disk_index]);
+			emu.insertGdrom(disk_index < disk_paths.size() ? disk_paths[disk_index] : "");
 			return true;
 		} catch (const FlycastException& e) {
 			ERROR_LOG(GDROM, "%s", e.what());
@@ -4031,6 +4036,10 @@ static unsigned retro_get_image_index()
 
 static bool retro_set_image_index(unsigned index)
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	std::lock_guard<std::mutex> guard(mtx_serialization);
+	lr::video::beforeOptionChange();
+#endif
 	disk_index = index;
 	try {
 		if (disk_index >= disk_paths.size())

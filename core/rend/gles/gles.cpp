@@ -1062,13 +1062,9 @@ void OpenGLRenderer::drawOSD()
 #endif
 }
 
-void OpenGLRenderer::Process(TA_context* ctx)
-{
-	if (gl.gl_major < 3 && settings.platform.isNaomi2())
-		throw RendererException(i18n::T("OpenGL ES 3.0+ required for Naomi 2"));
 #ifdef LIBRETRO_FRAME_CLOCK
-	if (resetTextureCache)
-		ResolveScreen(false);
+void OpenGLRenderer::captureDrawState(TA_context *ctx)
+{
 	auto& draw = ctx->rend.draw;
 	draw.deferred = false;
 	draw.fogVert = FOG_COL_VERT;
@@ -1092,6 +1088,40 @@ void OpenGLRenderer::Process(TA_context* ctx)
 			if (vmu_lcd_status[2*i] || crosshairNeeded(i))
 				draw.independent = false;
 	}
+}
+
+bool OpenGLRenderer::CaptureResident(TA_context *ctx)
+{
+	// The outstanding GL draw only samples the cache. Any upload, table
+	// change or loader activity requires the usual exclusive Process path.
+	if (resetTextureCache || updatePalette || (updateFogTable && config::Fog)
+			|| custom_texture.enabled() || config::DumpTextures)
+		return false;
+	captureDrawState(ctx);
+	if (!ctx->rend.draw.independent)
+		return false;
+	auto& inputs = ctx->rend.inputs;
+	for (auto& t : inputs.textures)
+	{
+		t.handle = TexCache.resident(t.tsp, t.tcw);
+		if (!t.handle)
+			return false;
+	}
+	inputs.collected = false;
+	inputs.captured = true;
+	return true;
+}
+#endif
+
+void OpenGLRenderer::Process(TA_context* ctx)
+{
+	if (gl.gl_major < 3 && settings.platform.isNaomi2())
+		throw RendererException(i18n::T("OpenGL ES 3.0+ required for Naomi 2"));
+#ifdef LIBRETRO_FRAME_CLOCK
+	if (resetTextureCache)
+		ResolveScreen(false);
+	captureDrawState(ctx);
+	auto& draw = ctx->rend.draw;
 #endif
 	gl.rendContext = &ctx->rend;
 	if (resetTextureCache) {

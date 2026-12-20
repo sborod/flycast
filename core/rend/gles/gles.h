@@ -511,6 +511,19 @@ private:
 class GlTextureCache final : public BaseTextureCache<TextureCacheData>
 {
 public:
+#ifdef LIBRETRO_FRAME_CLOCK
+	// No insertion, StrideSel mutation, GL work or custom image handling.
+	// Only legal between the input release of a screen and the next Process.
+	TextureCacheData *resident(TSP tsp, TCW tcw)
+	{
+		const auto it = cache.find(textureKey(tsp, tcw, 0));
+		if (it == cache.end() || it->second.NeedsUpdate() || !it->second.texID)
+			return nullptr;
+		if (!it->second.IsPaletted() && it->second.tcw.StrideSel != tcw.StrideSel)
+			return nullptr;
+		return &it->second;
+	}
+#endif
 	void Cleanup()
 	{
 		if (!texturesToDelete.empty())
@@ -542,6 +555,7 @@ struct OpenGLRenderer : Renderer
 	void RenderFramebuffer(const FramebufferInfo& info) override;
 #ifdef LIBRETRO_FRAME_CLOCK
 	bool CanDeferScreen() const override { return config::RendererType == RenderType::OpenGL; }
+	bool CaptureResident(TA_context *ctx) override;
 	void FinishScene(TA_context *ctx) override;
 	bool DeferCommands(TA_context *ctx) noexcept override;
 	void DeferScreen() override;
@@ -602,6 +616,7 @@ private:
 	rend_context deferred{};
 	std::unique_ptr<TA_context, decltype(&tactx_Recycle)> deferredCommands{nullptr, tactx_Recycle};
 	GLuint retainedFog = 0, retainedPalette = 0;
+	void captureDrawState(TA_context *ctx);
 	void releaseDeferred(rend_context& scene);
 #endif
 	bool renderFrame(int width, int height);

@@ -84,7 +84,7 @@ public:
 	TCW tcw;
 
 	// Decoded/filtered texture format
-	TextureType tex_type;
+	TextureType tex_type{}; // GPU-only RTT entries need not pass through Update().
 	u32 startAddress;	// texture data start address in vram
 
 	u32 dirty;			// frame number at which texture was overwritten
@@ -181,8 +181,8 @@ public:
 template<typename Texture>
 class BaseTextureCache
 {
-public:
-	Texture *getTextureCacheData(TSP tsp, TCW tcw, int area)
+protected:
+	u64 textureKey(TSP tsp, TCW tcw, int area) const
 	{
 		u64 key = tsp.full & TSPTextureCacheMask.full;
 		if (tcw.PixelFmt == PixelPal4 || tcw.PixelFmt == PixelPal8)
@@ -200,6 +200,13 @@ public:
 		else
 			key |= (u64)(tcw.full & TCWTextureCacheMask.full) << 32;
 
+		return key;
+	}
+
+public:
+	Texture *getTextureCacheData(TSP tsp, TCW tcw, int area)
+	{
+		const u64 key = textureKey(tsp, tcw, area);
 		auto it = cache.find(key);
 
 		Texture* texture;

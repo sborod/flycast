@@ -213,6 +213,10 @@ GLuint BindRTT(bool withDepthBuffer)
 	glTexImage2D(GL_TEXTURE_2D, 0, channels, fbw, fbh, 0, channels, format, 0);
 
 	gl.rtt.framebuffer = std::make_unique<GlFramebuffer>((int)fbw, (int)fbh, withDepthBuffer, texture);
+#ifdef LIBRETRO_FRAME_CLOCK
+	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+		return 0;
+#endif
 
 	glViewport(0, 0, fbw, fbh);
 
