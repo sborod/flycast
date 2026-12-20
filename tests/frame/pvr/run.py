@@ -35,6 +35,7 @@ def main():
             "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
         ]
         for sources in (
+            [HERE / "ingress.cpp"],
             [*pvr, "core/hw/pvr/ta.cpp", "core/hw/pvr/ta_vtx.cpp", "core/hw/pvr/ta_util.cpp", HERE / "worker.cpp"],
             ["core/rend/transform_matrix.cpp", HERE.parent / "geometry.cpp"],
         ):
