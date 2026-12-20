@@ -29,15 +29,17 @@ def main():
         gles = ["core/rend/gles/" + f + ".cpp" for f in ("gles", "gldraw", "gltex")]
         for mode in ([], ["-DLIBRETRO_FRAME_CLOCK"]):
             subprocess.run([*flags, *mode, "-fsyntax-only", *pvr, *gles], cwd=ROOT, env=env, check=True)
-        command = [
+        common = [
             *flags, "-DLIBRETRO_FRAME_CLOCK", "-DFLYCAST_TEST_FILES",
             "-ffunction-sections", "-fdata-sections", "-fvisibility=hidden",
             "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
-            *pvr, "core/hw/pvr/ta.cpp", "core/hw/pvr/ta_vtx.cpp", "core/hw/pvr/ta_util.cpp",
-            HERE / "worker.cpp", "-o", exe,
         ]
-        subprocess.run(command, cwd=ROOT, env=env, check=True)
-        subprocess.run([exe], cwd=tmp, env=env, check=True, timeout=30)
+        for sources in (
+            [*pvr, "core/hw/pvr/ta.cpp", "core/hw/pvr/ta_vtx.cpp", "core/hw/pvr/ta_util.cpp", HERE / "worker.cpp"],
+            ["core/rend/transform_matrix.cpp", HERE.parent / "geometry.cpp"],
+        ):
+            subprocess.run([*common, *sources, "-o", exe], cwd=ROOT, env=env, check=True)
+            subprocess.run([exe], cwd=tmp, env=env, check=True, timeout=30)
 
 
 if __name__ == "__main__":

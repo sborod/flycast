@@ -32,12 +32,45 @@ From the source root, with a matching configured CMake build directory:
 cmake --build "$build" --target frame_clock_test frame_frontend
 "$build/frame_clock_test"
 python3 -B tests/frame/audio/run.py
+python3 -B tests/frame/aica/run.py --compare 036ba808
+python3 -B tests/frame/pvr/run.py
+python3 -B tests/frame/custom_texture/run.py
+python3 -B tests/frame/visibility/run.py
+sh shell/libretro/video/egl_tests/run.sh
 ```
 
 `clock.cpp` is standalone C++17 and can also be compiled directly with
 assertions enabled. It advances a virtual monotonic clock, including constant
 early requests, overload, pause, reset, mixed field durations and clock
 quantization. The audio tests compile the actual libretro buffer code.
+The AICA comparison requires the pre-optimization Git revision shown above.
+Omit `--compare` to run the mixer assertions without history. PVR covers the
+real TA parser, region traversal, worker and viewport calculations with
+test doubles for GL and DMA. The EGL test uses the local CoreELEC builder
+image with Mesa; it deliberately injects driver failures. Run local tests
+separately from source staging so temporary test files stay out of manifests.
+
+On a host with sanitizer support, repeat the PVR and custom texture tests
+with `CXXFLAGS='-O1 -g -fsanitize=thread'` and separately with
+`CXXFLAGS='-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all'`.
+
+## Renderer ownership
+
+* One GL worker owns all live GL state. Ordinary commands borrow guest memory
+  until the last guest read or write. A completed input snapshot can transfer
+  ownership of the TA context to the worker before vertex decoding finishes.
+* While a screen is in flight, a complete replacement can wait as one raw TA
+  context. Only an immutable cache lookup may run on the producer. GL pins
+  surviving bindings before a texture pass or upload can change them. A full
+  replacement discards the old base. A dependent patch resolves it once.
+* A GPU-only RTT reserves its destination while the guest is idle. During the
+  draw, a dependent screen can capture the destination's address. GL publishes
+  the binding before sampling it. A fully captured screen holding the single
+  output reservation may finish that pass. A failure cancels the reservation.
+  VRAM writeback always completes before SH4 resumes.
+* A save waits for work using guest state and leaves pending screen history
+  intact. Rendering option changes resolve the pending scene with the old
+  options. Reset and load discard it and drain the output reader.
 
 ## Target integration
 
@@ -57,3 +90,10 @@ poll per call, callback thread ownership, pause, byte-identical consecutive
 saves, PCM packet lengths before and after restoring, controller changes,
 reset, and suppression of stale output after a failed load. A separate
 hardware measurement is necessary for physical input-to-display latency.
+
+With the same fixed-rate state, `rally` sends a single button press early
+in a run of 1,800 calls. Check `rtt` and `gpuOnly` in the logs for actual
+coverage. `pixels` spaces 90 calls apart and prints a fingerprint covering
+all RGB pixels of every new image. Compare equal field numbers from two
+builds. This deliberately slow test cannot measure throughput. PCM hashes
+include both signed channels, independent of packet boundaries.

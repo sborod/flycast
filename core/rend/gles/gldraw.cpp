@@ -203,6 +203,11 @@ void SetGPState(const PolyParam* gp,u32 cflip=0)
 		glcache.StencilFunc(GL_ALWAYS, stencil, stencil);
 	}
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	// Failed texture decoding must not sample a previous draw's binding.
+	if (gp->pcw.Texture && texture == nullptr)
+		glcache.BindTexture(GL_TEXTURE_2D, 0);
+#endif
 	if (texture != nullptr)
 	{
 		glcache.BindTexture(GL_TEXTURE_2D, texture->texID);

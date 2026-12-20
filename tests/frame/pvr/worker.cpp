@@ -8,6 +8,7 @@
 #include "hw/pvr/ta.h"
 #include "rend/gles/gles.h"
 #include "serialize.h"
+#include "util/worker_thread.h"
 
 #include <atomic>
 #include <cassert>
@@ -27,6 +28,8 @@ Option<bool> FixUpscaleBleedingEdge(""), Widescreen(""), SuperWidescreen(""), Ro
 Option<bool> IntegerScale(""), UseMipmaps("", true);
 Option<int> RenderResolution("", 480), ScreenStretching("", 100);
 Option<float> ExtraDepthScale("", 1);
+IntOption TextureUpscale("", 1);
+Option<bool> DumpTextures("");
 }
 
 settings_t settings{};
@@ -51,6 +54,9 @@ void EventManager::registerEvent(Event, Callback, void *) {}
 void EventManager::unregisterEvent(Event, Callback, void *) {}
 namespace ggpo { void endOfFrame() {} }
 void palette_update() {}
+CustomTexture custom_texture;
+CustomTexture::~CustomTexture() = default;
+bool CustomTexture::enabled() { return false; }
 Serializer::Serializer(void *p, size_t size, bool rollback)
 	: SerializeBase(size, rollback), data(static_cast<u8 *>(p)) {}
 Deserializer::Deserializer(const void *p, size_t size, bool rollback)
@@ -949,6 +955,28 @@ static void testTransfer()
 	consumer.join();
 }
 
+static void testPaletteKey()
+{
+	struct Keys : BaseTextureCache<TextureCacheData> {
+		using BaseTextureCache::textureKey;
+	} keys;
+	TCW tcw{};
+	tcw.full = 0;
+	tcw.PixelFmt = PixelPal4;
+	assert(BaseTextureCacheData::IsGpuHandledPaletted(TSP{}, tcw, 0));
+	const auto cpu0 = keys.textureKey(TSP{}, tcw, 1);
+	const auto gpu0 = keys.textureKey(TSP{}, tcw, 0);
+	tcw.PalSelect = 1;
+	assert(gpu0 == keys.textureKey(TSP{}, tcw, 0));
+	assert(gpu0 != cpu0 && cpu0 != keys.textureKey(TSP{}, tcw, 1));
+	tcw.full = 0;
+	const auto base = keys.textureKey(TSP{}, tcw, 0);
+	tcw.StrideSel = 1;
+	assert(base == keys.textureKey(TSP{}, tcw, 0));
+	tcw.ScanOrder = 1;
+	assert(base != keys.textureKey(TSP{}, tcw, 0));
+}
+
 static void testCapturedInputs(TestRenderer& gpu)
 {
 	auto *ctx = tactx_Alloc();
@@ -992,6 +1020,9 @@ static void testStrip64AndRecovery(TestRenderer& gpu)
 	strip.write(bad->tad);
 	assert(!ta_capture_inputs(bad)); // EOL inside a 64-byte polygon strip
 	strip.vertices[2].pcw.EndOfStrip = 1;
+	strip.write(bad->tad);
+	--bad->tad.thd_data;
+	assert(!ta_collect_inputs(bad)); // byte-truncated savestate
 	strip.write(bad->tad);
 	bad->tad.thd_data -= 2 * sizeof(Ta_Dma); // missing final color half and EOL
 	assert(!ta_capture_inputs(bad) && gpu.lookups == before);
@@ -1038,6 +1069,7 @@ int main()
 	testActiveStop();
 	testTransfer();
 	testLateInputs();
+	testPaletteKey();
 	testCapturedInputs(gpu);
 	testStrip64AndRecovery(gpu);
 	testDeferredCommands(gpu);

@@ -1201,6 +1201,8 @@ bool ta_collect_inputs(TA_context *ctx)
 		inputs.textures.push_back({bg.tsp, bg.tcw, nullptr});
 	const auto *data = reinterpret_cast<const Ta_Dma *>(ctx->getTADataBegin());
 	const auto *end = reinterpret_cast<const Ta_Dma *>(ctx->getTADataEnd());
+	if ((ctx->getTADataEnd() - ctx->getTADataBegin()) % sizeof(Ta_Dma))
+		return false; // a restored command buffer may end inside a word
 	const auto& types = TaTypeLut::instance();
 	u32 list = ListType_None;
 	unsigned vertexSize = 0;

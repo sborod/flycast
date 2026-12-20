@@ -272,7 +272,7 @@ static void deserializeContext(Deserializer& deser, TA_context **pctx)
 	}
 	u32 size;
 	deser >> size;
-	if (size > TA_DATA_SIZE)
+	if (size > TA_DATA_SIZE || (!settings.platform.isNaomi2() && size % sizeof(Ta_Dma)))
 		throw Deserializer::Exception("Invalid TA context size");
 	*pctx = tactx_Find(address, true);
 	tad_context& tad = (*pctx)->tad;
