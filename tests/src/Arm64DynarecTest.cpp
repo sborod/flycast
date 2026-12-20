@@ -2,12 +2,16 @@
 #include "types.h"
 #if FEAT_SHREC == DYNAREC_JIT && HOST_CPU == CPU_ARM64 && defined(__linux__)
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <csignal>
+#include <memory>
 #include <random>
+#include <vector>
 #include "emulator.h"
 #include "hw/sh4/dyna/ngen.h"
+#include "hw/sh4/sh4_interrupts.h"
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_sched.h"
 #include "hw/sh4/modules/mmu.h"
@@ -324,6 +328,209 @@ TEST_F(Arm64DynarecTest, FloatStoreQueueAndRam)
 			EXPECT_EQ(bits, addrspace::read32(addr));
 		else
 			EXPECT_EQ(0, memcmp(Sh4cntx.sq_buffer[1].data + 8, &bits, sizeof(bits)));
+	}
+}
+
+#ifdef LIBRETRO_FRAME_CLOCK
+// Run through the requested tick and preserve the balance on yield.
+void runToYield(int ticks, void (*onFirst)() = nullptr)
+{
+	struct Probe { int calls; void (*first)(); } probe{0, onFirst};
+	sh4_sched_set_budget(ticks * SH4_TIMESLICE);
+	const int timer = sh4_sched_register(ticks, [](int target, int, int, void *arg) {
+		auto& p = *static_cast<Probe *>(arg);
+		if (++p.calls == 1 && p.first)
+			p.first();
+		if (p.calls < target)
+			return SH4_TIMESLICE;
+		sh4_sched_yield();
+		return 0;
+	}, &probe);
+	sh4_sched_request(timer, 1);
+	emu.getSh4Executor()->Start();
+	emu.getSh4Executor()->Run();
+	sh4_sched_unregister(timer);
+	sh4_sched_set_budget(0); // Clear the yield request for subsequent tests.
+	EXPECT_EQ(ticks, probe.calls);
+	EXPECT_EQ(0u, Sh4cntx.CpuRunning);
+}
+
+TEST_F(Arm64DynarecTest, CounterSignReturnAndYield)
+{
+	load({0x7801, 0xaffd, 0x0009}); // add #1,r8; bra pc; nop
+	int cost = 0;
+	for (int initial : {-SH4_TIMESLICE - 1, -1, 0, 1, SH4_TIMESLICE})
+	{
+		SCOPED_TRACE(initial);
+		Sh4cntx.pc = pc;
+		Sh4cntx.r[8] = 0;
+		Sh4cntx.cycle_counter = initial;
+		runToYield(1);
+		auto block = bm_GetBlock(pc);
+		ASSERT_TRUE(block);
+		cost = block->guest_cycles;
+		ASSERT_GT(cost, 0);
+		const int runs = initial < 0 ? 0 : initial / cost + 1; // Zero still runs the block.
+		EXPECT_EQ(pc, Sh4cntx.pc);
+		EXPECT_EQ(static_cast<u32>(runs), Sh4cntx.r[8]);
+		EXPECT_EQ(initial + SH4_TIMESLICE - runs * cost, Sh4cntx.cycle_counter);
+	}
+
+	// A returning scheduler can replace the balance before the first subtraction.
+	constexpr int replacement = 13;
+	Sh4cntx.pc = pc;
+	Sh4cntx.r[8] = 0;
+	Sh4cntx.cycle_counter = -1;
+	runToYield(2, [] { Sh4cntx.cycle_counter = replacement; });
+	const int runs = replacement / cost + 1;
+	EXPECT_EQ(static_cast<u32>(runs), Sh4cntx.r[8]);
+	EXPECT_EQ(replacement + SH4_TIMESLICE - runs * cost, Sh4cntx.cycle_counter);
+}
+
+TEST_F(Arm64DynarecTest, InterruptAndYield)
+{
+	load({0x7801, 0xaffd, 0x0009});
+	const u32 vector = pc + 0x1600;
+	addrspace::write16(vector, 0x7901); // add #1,r9
+	addrspace::write16(vector + 2, 0xaffd);
+	addrspace::write16(vector + 4, 0x0009);
+	for (int ticks : {1, 2})
+	{
+		SCOPED_TRACE(ticks);
+		Sh4cntx.vbr = vector - 0x600;
+		Sh4cntx.sr.BL = 0;
+		Sh4cntx.sr.IMASK = 0;
+		SRdecode();
+		Sh4cntx.r[8] = Sh4cntx.r[9] = 0;
+		Sh4cntx.pc = pc;
+		Sh4cntx.cycle_counter = -3;
+		runToYield(ticks, [] { SetInterruptPend(sh4_IRL_9); });
+		ResetInterruptPend(sh4_IRL_9);
+		EXPECT_EQ(pc, Sh4cntx.spc);
+		EXPECT_EQ(vector, Sh4cntx.pc);
+		if (ticks == 1)
+		{
+			// IRQ and yield coincide: resume at the vector with its full balance.
+			EXPECT_EQ(0u, Sh4cntx.r[9]);
+			EXPECT_EQ(SH4_TIMESLICE - 3, Sh4cntx.cycle_counter);
+			runToYield(1);
+		}
+		auto handler = bm_GetBlock(vector);
+		ASSERT_TRUE(handler);
+		const int cost = handler->guest_cycles;
+		ASSERT_GT(cost, 0);
+		const int count = (SH4_TIMESLICE - 3) / cost + 1;
+		EXPECT_EQ(0u, Sh4cntx.r[8]);
+		EXPECT_EQ(static_cast<u32>(count), Sh4cntx.r[9]);
+		EXPECT_EQ(2 * SH4_TIMESLICE - 3 - count * cost, Sh4cntx.cycle_counter);
+	}
+}
+#endif
+
+constexpr u32 tbnzW1Sign = 0x37f80001u; // TBNZ w1, #31, .
+
+TEST_F(Arm64DynarecTest, SchedulerBranchRange)
+{
+	load({0x7801, 0xaffd, 0x0009});
+	shil_opcode add{};
+	add.op = shop_add;
+	add.rd = add.rs1 = reg_r8;
+	add.rs2 = 1u;
+	for (u32 words : {10u, 8191u, 8192u, 8194u})
+	{
+		SCOPED_TRACE(words);
+		std::unique_ptr<RuntimeBlockInfo> pending(sh4Dynarec->allocateBlock());
+		auto *block = pending.get();
+		ASSERT_TRUE(block->Setup(pc, Sh4cntx.fpscr));
+		// Test, SUB, STR, R8 load/store and four exit words span nine words.
+		const u32 adds = words - 9;
+		block->oplist.assign(adds, add);
+		block->BlockType = BET_StaticJump;
+		block->BranchBlock = pc;
+		block->guest_cycles = SH4_TIMESLICE / 2;
+		emu.getSh4Executor()->Start();
+		sh4Dynarec->compile(block, false, true);
+		bm_AddBlock(pending.release());
+		emu.getSh4Executor()->Stop();
+		const auto code = reinterpret_cast<const u32 *>(block->code);
+		const u32 full = block->host_code_size;
+		ASSERT_EQ(words, block->relink_offset / 4 + 4 - 1);
+		ASSERT_GT(block->host_opcodes, words + 1);
+		ASSERT_LE(block->host_opcodes, full / 4);
+		const u32 branch = words < 8192 ? tbnzW1Sign | (words << 5) : 0x14000000u | words;
+		ASSERT_EQ(branch, code[1]);
+		EXPECT_EQ(0x51000021u | (block->guest_cycles << 10), code[2]); // sub w1,w1,#cycles
+		EXPECT_EQ(0xb9000381u, code[3] & 0xffc003ffu); // str w1,[x28,...]
+		const u32 last = block->host_opcodes - 1;
+		EXPECT_EQ(0x14000000u | ((2u - last) & 0x03ffffffu), code[last]); // b back to sub
+#ifdef LIBRETRO_FRAME_CLOCK
+		for (int initial : {0, -1, -SH4_TIMESLICE - 1})
+		{
+			Sh4cntx.pc = pc;
+			Sh4cntx.r[8] = 0;
+			Sh4cntx.cycle_counter = initial;
+			const int ticks = initial == 0 ? 1 : 2;
+			const int runs = initial == -1 ? 2 : 1;
+			runToYield(ticks);
+			EXPECT_EQ(runs * adds, Sh4cntx.r[8]);
+			EXPECT_EQ(initial + ticks * SH4_TIMESLICE - runs * (SH4_TIMESLICE / 2), Sh4cntx.cycle_counter);
+			EXPECT_EQ(pc, Sh4cntx.pc);
+		}
+#else
+		Sh4cntx.r[8] = 0;
+		execute();
+		EXPECT_GE(Sh4cntx.r[8], 3 * adds);
+#endif
+		EXPECT_EQ(full, block->host_code_size);
+		bm_DiscardBlock(block);
+	}
+}
+
+TEST_F(Arm64DynarecTest, AllExitSlotsAndLiteralPool)
+{
+	const u32 address = pc + 0x24;
+	addrspace::write16(address, 0x7801);
+	addrspace::write16(address + 2, 0xaffd);
+	addrspace::write16(address + 4, 0x0009);
+	for (auto type : {BET_StaticJump, BET_StaticCall, BET_StaticIntr, BET_DynamicJump,
+			BET_DynamicCall, BET_DynamicRet, BET_DynamicIntr, BET_Cond_0, BET_Cond_1})
+	{
+		SCOPED_TRACE(type);
+		std::unique_ptr<RuntimeBlockInfo> pending(sh4Dynarec->allocateBlock());
+		auto *block = pending.get();
+		ASSERT_TRUE(block->Setup(address, Sh4cntx.fpscr));
+		block->BlockType = type;
+		block->BranchBlock = address + 6;
+		block->NextBlock = address + 12;
+		sh4Dynarec->compile(block, true, true); // Force CheckBlock's literals.
+		bm_AddBlock(pending.release());
+		const auto code = reinterpret_cast<const u32 *>(block->code);
+		const u32 full = block->host_code_size;
+		ASSERT_GT(full, block->host_opcodes * 4);
+		ASSERT_LT(block->relink_offset / 4, block->host_opcodes);
+		u32 test = 0;
+		while (test < block->relink_offset / 4 && (code[test] & 0xfff8001fu) != tbnzW1Sign)
+			++test;
+		ASSERT_LT(test, block->relink_offset / 4);
+		const u32 cold = test + ((code[test] >> 5) & 0x3fffu);
+		ASSERT_GT(cold, block->relink_offset / 4);
+		ASSERT_LT(cold, block->host_opcodes);
+		const std::vector<u32> suffix(code + cold, code + full / 4);
+		auto end = reinterpret_cast<u8 *>(CC_RW2RX(block->code)) + full;
+		for (bool running : {true, false})
+		{
+			if (running)
+				emu.getSh4Executor()->Start();
+			const u32 size = block->relink_offset + block->Relink(); // As in rdv_LinkBlock.
+			emu.getSh4Executor()->Stop();
+			ASSERT_EQ(full, size);
+			EXPECT_EQ(full, block->host_code_size);
+			EXPECT_EQ(block, bm_GetBlock(end - 1).get());
+			EXPECT_FALSE(block->containsCode(code + full / 4));
+			EXPECT_TRUE(std::equal(suffix.begin(), suffix.end(), code + cold));
+		}
+		bm_DiscardBlock(block);
+		EXPECT_EQ(block, bm_GetStaleBlock(end - 1).get());
 	}
 }
 

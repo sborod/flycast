@@ -51,6 +51,7 @@ struct DynaRBI : RuntimeBlockInfo
 	: sh4ctx(sh4ctx), codeBuffer(codeBuffer) {}
 	u32 Relink() override;
 	int conditionReg = -1;
+	u32 relinkSize = 0; // Bytes reserved for the exits before the scheduler.
 
 private:
 	Sh4Context& sh4ctx;
@@ -266,13 +267,12 @@ public:
 		// run register allocator
 		regalloc.DoAlloc(block);
 
-		// scheduler
+		// Patch this word once the distance is known. An unresolved TBNZ
+		// could cause VIXL to insert a veneer inside a memory or exit slot.
 		Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		Nop();
+		const ptrdiff_t schedulerTest = GetBuffer()->GetCursorOffset() - kInstructionSize;
 		Label cycles_remaining;
-		Tbz(w1, 31, &cycles_remaining);
-		Mov(w0, block->vaddr);
-		GenCall(arm64_intc_sched);
-		Mov(w1, w0);
 		Bind(&cycles_remaining);
 
 		Sub(w1, w1, block->guest_cycles);
@@ -988,8 +988,30 @@ public:
 
 		block->relink_offset = (u32)GetBuffer()->GetCursorOffset();
 		block->relink_data = 0;
+		static_cast<DynaRBI*>(block)->relinkSize = RelinkBlock(block);
 
-		RelinkBlock(block);
+		// All exits transfer control, including the non-returning link stubs.
+		// Keep the common case sequential and test the balance before Sub.
+		const ptrdiff_t words = GetBuffer()->GetOffsetFrom(schedulerTest) / kInstructionSize;
+		u32 branch;
+		if (vixl::IsInt14(words))
+			branch = TBNZ | Assembler::ImmTestBranchBit(31)
+					| Assembler::ImmTestBranch(words) | Assembler::Rt(w1);
+		else
+		{
+			// Beyond +32764 bytes, test here instead. VIXL can expand the
+			// backward TBZ to the already bound label into TBNZ + B.
+			verify(vixl::IsInt26(words));
+			// Allow two words for the test, two for the PC, BL and B.
+			const size_t pool = GetLiteralPool()->IsEmpty() ? 0 : GetLiteralPoolMaxSize();
+			verify(GetBuffer()->GetSizeInBytes() + 6 * kInstructionSize + pool <= GetBuffer()->GetCapacity());
+			branch = vixl::aarch64::B | Assembler::ImmUncondBranch(words);
+			Tbz(w1, 31, &cycles_remaining);
+		}
+		GetBuffer()->UpdateData(schedulerTest, &branch, sizeof(branch));
+		Mov(w0, block->vaddr);
+		GenCall(arm64_intc_sched);
+		B(&cycles_remaining);
 
 		Finalize();
 		jitWriteProtect(codeBuffer, true);
@@ -1400,7 +1422,7 @@ public:
 		Label intc_sched;
 		Label end_mainloop;
 
-		// int arm64_intc_sched(u32 pc, int cycle_counter)
+		// arm64_intc_sched: w0 = pc, w1 = cycle_counter (in/out)
 		arm64_intc_sched = GetCursorAddress<DynaCode *>();
 		verify((void *)arm64_intc_sched == codeBuffer.getBase());
 		B(&intc_sched);
@@ -1534,7 +1556,7 @@ public:
 		Ret();
 
 		//
-		// int arm64_intc_sched(u32 pc, u32 cycle_counter)
+		// arm64_intc_sched: return the balance in w1 for the block's Sub.
 		//
 		Bind(&intc_sched);	// w0 is pc, w1 is cycle_counter
 
@@ -1554,7 +1576,7 @@ public:
 #endif
 		Cbnz(w0, &do_interrupts);
 		Mov(lr, x29);
-		Ldr(w0, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
 		Ret();
 
 		Bind(&do_interrupts);
@@ -2479,6 +2501,7 @@ u32 DynaRBI::Relink()
 {
 #ifndef NO_BLOCK_LINKING
 	//printf("DynaRBI::Relink %08x\n", this->addr);
+	verify(relink_offset + relinkSize < host_code_size);
 	jitWriteProtect(codeBuffer, false);
 	// Most relinks only change a B/BL in one or two four-instruction slots.
 	// Keep the full emitter for MMU transitions and for stopped CPUs.
@@ -2504,7 +2527,7 @@ u32 DynaRBI::Relink()
 			// two exits so that either path can be unlinked independently.
 			u32 *test = start + (conditionReg < 0);
 			end = test + 9;
-			verify((u8 *)end <= (u8 *)code + host_code_size);
+			verify((u8 *)end == (u8 *)start + relinkSize);
 			auto next = pNextBlock ? distance(test, (void *)pNextBlock->code) : 5;
 			if (next < -(1 << 18) || next >= (1 << 18))
 				next = 5;
@@ -2516,7 +2539,7 @@ u32 DynaRBI::Relink()
 		else
 		{
 			end = start + 4;
-			verify((u8 *)end <= (u8 *)code + host_code_size);
+			verify((u8 *)end == (u8 *)start + relinkSize);
 			setExit(start, pBranchBlock, linkBlockGenericStub);
 		}
 		virtmem::flush_cache(CC_RW2RX(start), CC_RW2RX(end), start, end);
@@ -2526,15 +2549,15 @@ u32 DynaRBI::Relink()
 
 	Arm64Assembler *compiler = new Arm64Assembler(sh4ctx, codeBuffer, (u8 *)this->code + this->relink_offset);
 
-	u32 code_size = compiler->RelinkBlock(this);
+	compiler->RelinkBlock(this);
 	compiler->Finalize(true);
+	verify(compiler->GetBuffer()->GetSizeInBytes() == relinkSize);
 	delete compiler;
 	jitWriteProtect(codeBuffer, true);
-
-	return code_size;
-#else
-	return 0;
 #endif
+	// rdv_LinkBlock recomputes host_code_size from this value. Include
+	// the unchanged scheduler and any literal pool after the exits.
+	return host_code_size - relink_offset;
 }
 
 void Arm64RegAlloc::Preload(u32 reg, eReg nreg)
