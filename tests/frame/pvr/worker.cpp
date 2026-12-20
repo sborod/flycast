@@ -9,9 +9,16 @@
 #include "rend/gles/gles.h"
 #include "serialize.h"
 
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <future>
+#include <memory>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace config {
 RendererOption RendererType;
@@ -62,13 +69,43 @@ bool BaseTextureCacheData::Delete() { std::abort(); }
 bool TextureCacheData::Delete() { std::abort(); }
 void TextureCacheData::UploadToGPU(int, int, const u8 *, bool, bool) { std::abort(); }
 
-static int scheduled, recycled, interrupts, vblanks;
+enum class Slot { Free, Reserved, Reading };
+static Slot slot;
+static int scheduled, recycledSH4, recycledGL, interrupts, vblanks;
 static std::thread::id frontend = std::this_thread::get_id(), glThread;
 static void checkGL() { assert(std::this_thread::get_id() == glThread); }
 static void checkSH4() { assert(std::this_thread::get_id() == frontend); }
 void Emulator::vblank() { checkSH4(); ++vblanks; }
 void scheduleRenderDone(TA_context *) { checkSH4(); ++scheduled; }
-void onRenderContextRecycle(TA_context *) { checkSH4(); ++recycled; }
+
+// GL records each captured scene by its unique color, even when the pool
+// reuses a TA address. SH4 checks the sequence only at synchronization points.
+enum SceneStep { Captured, Held, Parsed, Drawn, Recycled };
+using SceneTrace = std::vector<std::pair<SceneStep, u32>>;
+static SceneTrace trace;
+static void expectTrace(const SceneTrace& expected)
+{
+	assert(trace == expected);
+	trace.clear();
+}
+
+void onRenderContextRecycle(TA_context *ctx)
+{
+	if (ctx->rend.draw.independent)
+	{
+		checkGL();
+		if (!ctx->rend.draw.deferred)
+			assert(slot == Slot::Reading); // accepted screen has been submitted
+		trace.emplace_back(Recycled, ctx->rend.fog_clamp_min.full);
+		++recycledGL;
+	}
+	else
+	{
+		checkSH4();
+		++recycledSH4;
+	}
+}
+
 void asic_RaiseInterrupt(HollyInterruptID id)
 {
 	checkSH4();
@@ -77,8 +114,6 @@ void asic_RaiseInterrupt(HollyInterruptID id)
 }
 void asic_RaiseInterruptBothCLX(HollyInterruptID) { std::abort(); }
 
-enum class Slot { Free, Reserved, Reading };
-static Slot slot;
 static unsigned reservations, mandatory, submissions, cancellations;
 static bool resized, written;
 static int width, height;
@@ -141,11 +176,19 @@ static void finishRead()
 
 struct TestRenderer final : Renderer
 {
+	unsigned lookups = 0;
+	BaseTextureCacheData *GetTexture(TSP, TCW, int) override
+	{
+		++lookups;
+		return nullptr;
+	}
 	bool Init() override { return true; }
 	void Term() override {}
 	bool Present() override { std::abort(); }
 	bool CanDeferScreen() const override { return true; }
 	TA_context *current = nullptr;
+	std::unique_ptr<TA_context, decltype(&tactx_Recycle)> commands{nullptr, tactx_Recycle};
+	std::future<void> resume;
 	rend_context saved{};
 	bool deferred = false;
 	unsigned rtt = 0, writeback = 0, scans = 0, draws = 0, restored = 0, dropped = 0;
@@ -157,13 +200,61 @@ struct TestRenderer final : Renderer
 		if (error == Error::Process)
 			throw RendererException("process");
 		current = ctx;
+		if (ctx->getTADataBegin() != ctx->getTADataEnd())
+		{
+			// The textured strips exercise the asynchronous screen path.
+			auto& rc = ctx->rend;
+			assert(!rc.isRTT && !deferred);
+			rc.draw.independent = true;
+			assert(ta_capture_inputs(ctx));
+			assert(rc.inputs.textures.size() == 1 && rc.inputs.next == 0);
+			trace.emplace_back(Captured, rc.fog_clamp_min.full);
+			return;
+		}
 		ta_parse(ctx, true);
 		assert(!ctx->rend.render_passes.empty() && ctx->rend.global_param_op[0].count == 4);
+	}
+	void waitForSH4()
+	{
+		if (resume.valid())
+		{
+			assert(resume.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+			resume.get();
+		}
+	}
+	bool DeferCommands(TA_context *ctx) override
+	{
+		checkGL();
+		assert(current == ctx && !commands && !deferred);
+		waitForSH4();
+		assert(ctx->rend.inputs.captured && ctx->rend.render_passes.empty());
+		ctx->rend.draw.deferred = true;
+		commands.reset(ctx);
+		current = nullptr;
+		deferred = true;
+		trace.emplace_back(Held, ctx->rend.fog_clamp_min.full);
+		return true;
+	}
+	void FinishScene(TA_context *ctx) override
+	{
+		checkGL();
+		if (ctx != commands.get())
+		{
+			assert(ctx == current);
+			waitForSH4();
+		}
+		auto& rc = ctx->rend;
+		assert(rc.inputs.captured && rc.inputs.next == 0 && rc.render_passes.empty());
+		ta_parse(ctx, true);
+		assert(rc.render_passes.size() == 1 && rc.inputs.next == 1);
+		assert(rc.global_param_op.at(1).count == 3 && rc.verts.size() == 7);
+		assert(rc.verts.back().col[3] == 255);
+		trace.emplace_back(Parsed, rc.fog_clamp_min.full);
 	}
 	void DeferScreen() override
 	{
 		checkGL();
-		assert(!deferred && slot == Slot::Reading);
+		assert(!deferred && !current->rend.inputs.captured && slot == Slot::Reading);
 		std::swap(saved, current->rend);
 		deferred = true;
 	}
@@ -173,12 +264,17 @@ struct TestRenderer final : Renderer
 		assert(deferred);
 		if (draw)
 		{
-			base = saved.fog_clamp_min.full;
+			if (commands)
+				FinishScene(commands.get());
+			base = (commands ? commands->rend : saved).fog_clamp_min.full;
 			++restored;
 		}
 		else
 			++dropped;
-		saved.Clear();
+		if (commands)
+			commands.reset();
+		else
+			saved.Clear();
 		deferred = false;
 	}
 	bool Render() override
@@ -197,6 +293,11 @@ struct TestRenderer final : Renderer
 		assert(slot == Slot::Reserved && resized && !written && !deferred);
 		if (error == Error::Render)
 			return false;
+		if (rc.inputs.captured)
+		{
+			assert(rc.render_passes.size() == 1);
+			trace.emplace_back(Drawn, rc.fog_clamp_min.full);
+		}
 		if (rc.clearFramebuffer)
 			base = 0;
 		if (rc.fbClip.size.x == 640)
@@ -221,9 +322,8 @@ struct TestRenderer final : Renderer
 
 // Supply a 20x15 region list, optionally repeating the first tile for
 // another pass or leaving a hole in the middle of the bounding rectangle.
-static void startRender(u32 address, u32 color, bool partial = false, bool hole = false, int passes = 1)
+static void prepareRender(u32 address, u32 color, bool partial = false, bool hole = false, int passes = 1)
 {
-	const int before = recycled;
 	for (int pass = 0; pass < passes; ++pass)
 	{
 		ram[256 + pass] = 0x800 + pass * 32;
@@ -248,10 +348,58 @@ static void startRender(u32 address, u32 color, bool partial = false, bool hole 
 	FB_W_SOF1 = address;
 	FB_X_CLIP.max = partial ? 319 : 639;
 	FOG_CLAMP_MIN.full = color;
+}
+
+static void dispatchRender(int expectedSH4Returns)
+{
+	const int before = recycledSH4;
 	rend_start_render();
-	assert(recycled == before + passes);
+	assert(recycledSH4 == before + expectedSH4Returns);
 	rend_end_render(0, 0, 0, nullptr);
 	assert(interrupts == scheduled * 3);
+}
+
+static void startRender(u32 address, u32 color, bool partial = false, bool hole = false, int passes = 1)
+{
+	prepareRender(address, color, partial, hole, passes);
+	dispatchRender(passes);
+}
+
+struct Strip64
+{
+	TA_PolyParam0 header{};
+	TA_VertexParam vertices[3]{};
+	Ta_Dma end{};
+
+	Strip64()
+	{
+		header.pcw.ParaType = ParamType_Polygon_or_Modifier_Volume;
+		header.pcw.Texture = header.pcw.Col_Type = 1; // type 5, floating color
+		header.tcw.full = 23;
+		for (auto& v : vertices)
+		{
+			v.pcw.ParaType = ParamType_Vertex_Parameter;
+			v.vtx5A.xyz[2] = 1;
+			v.vtx5B.BaseA = 1;
+		}
+		vertices[1].vtx5A.xyz[0] = vertices[2].vtx5A.xyz[1] = 1;
+		vertices[2].pcw.EndOfStrip = 1;
+		end.pcw.ParaType = ParamType_End_Of_List;
+	}
+
+	void write(tad_context& tad) const
+	{
+		std::memcpy(tad.thd_root, this, sizeof(*this));
+		tad.thd_data = tad.thd_root + sizeof(*this);
+	}
+};
+static_assert(sizeof(Strip64) == 32 + 3 * 64 + 32);
+
+static void startCaptured(u32 color, bool partial = false)
+{
+	prepareRender(0x10000, color, partial);
+	Strip64{}.write(ta_tad);
+	dispatchRender(0);
 }
 
 static std::thread startWorker()
@@ -306,6 +454,8 @@ static void testScreens(TestRenderer& gpu)
 	// A deferred request for another address has not erased the current
 	// physical color buffer. A patch to the latter should reuse its base.
 	startRender(0, 7);
+	rend_worker_wait(); // save must leave B pending and A intact
+	assert(gpu.deferred);
 	finishRead();
 	startRender(0x10000, 2001, true);
 	assert(gpu.base == 1001 && gpu.patch == 2001 && gpu.restored == 1);
@@ -382,6 +532,118 @@ static void testReset(TestRenderer& gpu)
 		assert(!gpu.deferred && gpu.base == 0 && gpu.patch == 11);
 		finishRead();
 		rend_worker_barrier();
+		rend_worker_stop();
+		worker.join();
+	}
+}
+
+static void testDeferredCommands(TestRenderer& gpu)
+{
+	auto worker = startWorker();
+	startRender(0, 100); // keep the DMA reader busy
+	const auto submitted = submissions, before = gpu.lookups, rtt = gpu.rtt;
+	const auto restored = gpu.restored, dropped = gpu.dropped;
+	rend_take_work_stats();
+
+	// GL cannot finish DeferCommands until STARTRENDER and the IRQs have
+	// returned on SH4. A worker barrier here would consume the pending base.
+	std::promise<void> defer;
+	gpu.resume = defer.get_future();
+	startCaptured(1);
+	expectTrace({{Captured, 1}});
+	assert(gpu.lookups == before + 1 && slot == Slot::Reading);
+	defer.set_value();
+
+	// Even at the same address, the next full screen replaces scene 1
+	// without parsing it. Only scene 2 is needed by the partial draw.
+	startCaptured(2);
+	rend_worker_wait();
+	expectTrace({{Held, 1}, {Recycled, 1}, {Captured, 2}, {Held, 2}});
+	assert(gpu.commands && gpu.base == 100);
+	finishRead();
+	startCaptured(3, true);
+	rend_worker_barrier();
+	expectTrace({{Parsed, 2}, {Recycled, 2}, {Captured, 3}, {Parsed, 3}, {Drawn, 3}, {Recycled, 3}});
+	assert(gpu.dropped == dropped + 1 && gpu.restored == restored + 1);
+	assert(gpu.base == 2 && gpu.patch == 3 && submissions == submitted + 1);
+
+	// RTT is synchronous, so it also provides a checkpoint that doesn't
+	// resolve the held screen. The patch must see both results.
+	startCaptured(4);
+	startRender(0x1000000, 0);
+	expectTrace({{Captured, 4}, {Held, 4}});
+	assert(gpu.rtt == rtt + 1 && gpu.commands && slot == Slot::Reading);
+	finishRead();
+	std::promise<void> finish;
+	gpu.resume = finish.get_future();
+	startCaptured(5, true);
+	expectTrace({{Parsed, 4}, {Recycled, 4}, {Captured, 5}});
+	assert(gpu.restored == restored + 2 && gpu.base == 4 && !gpu.commands);
+	assert(slot == Slot::Reserved && submissions == submitted + 1);
+	const u32 original = REGION_BASE;
+	REGION_BASE = ~0u; // SH4 is free to change guest state before FinishScene
+	finish.set_value();
+	rend_worker_barrier();
+	REGION_BASE = original;
+	expectTrace({{Parsed, 5}, {Drawn, 5}, {Recycled, 5}});
+	assert(gpu.base == 4 && gpu.patch == 5 && gpu.sampled == rtt + 1);
+	const auto stats = rend_take_work_stats();
+	assert(stats.screens == 5 && stats.async == 5 && stats.full == 3 && stats.omitted == 3);
+	assert(stats.textures == 1 && gpu.lookups == before + 5);
+
+	// Normal frontend stop drains a pending base once, without submitting it.
+	startCaptured(6);
+	rend_worker_barrier();
+	rend_worker_barrier();
+	rend_worker_stop();
+	worker.join();
+	expectTrace({{Captured, 6}, {Held, 6}, {Parsed, 6}, {Recycled, 6}});
+	assert(gpu.base == 6 && submissions == submitted + 2);
+	finishRead();
+}
+
+static void testInvalidateCommands(TestRenderer& gpu)
+{
+	enum class Invalidate { Stop, SoftReset, Reset, Load };
+	for (auto action : {Invalidate::Stop, Invalidate::SoftReset, Invalidate::Reset, Invalidate::Load})
+	{
+		auto worker = startWorker();
+		startRender(0x10000, 7);
+		startCaptured(8);
+		rend_worker_wait();
+		assert(gpu.commands && gpu.base == 7);
+		const auto dropped = gpu.dropped;
+		switch (action)
+		{
+		case Invalidate::Stop:
+			rend_worker_stop(); // interrupted session, no draining barrier
+			worker.join();
+			worker = startWorker();
+			break;
+		case Invalidate::SoftReset:
+			tactx_Term();
+			break;
+		case Invalidate::Reset:
+			rend_reset();
+			break;
+		case Invalidate::Load:
+		{
+			u8 bytes[64];
+			Serializer ser(bytes, sizeof(bytes));
+			rend_serialize(ser);
+			assert(gpu.commands);
+			Deserializer deser(bytes, ser.size());
+			rend_deserialize(deser);
+			break;
+		}
+		}
+		finishRead();
+		startRender(0x10000, 9, true);
+		rend_worker_barrier();
+		expectTrace({{Captured, 8}, {Held, 8}, {Recycled, 8}});
+		assert(!gpu.commands && gpu.dropped == dropped + 1);
+		assert(gpu.base == 0 && gpu.patch == 9);
+		finishRead();
 		rend_worker_stop();
 		worker.join();
 	}
@@ -502,6 +764,75 @@ static void testTransfer()
 	consumer.join();
 }
 
+static void testCapturedInputs(TestRenderer& gpu)
+{
+	auto *ctx = tactx_Alloc();
+	Ta_Dma stream[5]{};
+	stream[0].pcw.ParaType = ParamType_Polygon_or_Modifier_Volume;
+	stream[0].pcw.Texture = 1;
+	stream[0].data_32[1] = 15;
+	stream[0].data_32[2] = 23;
+	for (int i = 1; i < 4; ++i)
+		stream[i].pcw.ParaType = ParamType_Vertex_Parameter;
+	stream[3].pcw.EndOfStrip = 1;
+	stream[4].pcw.ParaType = ParamType_End_Of_List;
+	std::memcpy(ctx->tad.thd_root, stream, sizeof(stream));
+	ctx->tad.thd_data += sizeof(stream);
+	const auto before = gpu.lookups;
+	assert(ta_capture_inputs(ctx));
+	assert(gpu.lookups == before + 1);
+	assert(ctx->rend.inputs.textures[0].tcw.full == 23);
+	bool sorted = ctx->rend.inputs.region.autosort;
+	const u32 original = REGION_BASE;
+	REGION_BASE = ~0u; // a live read during parsing would fail the VRAM stub
+	ta_parse(ctx, true);
+	assert(ctx->rend.render_passes.at(0).autosort == sorted);
+	assert(gpu.lookups == before + 1 && ctx->rend.inputs.next == 1);
+	REGION_BASE = original;
+	ctx->Reset();
+	assert(!ctx->rend.inputs.captured);
+	stream[0].pcw.ParaType = ParamType_Sprite;
+	std::memcpy(ctx->tad.thd_root, stream, sizeof(Ta_Dma) * 2);
+	ctx->tad.thd_data += sizeof(Ta_Dma) * 2;
+	assert(!ta_capture_inputs(ctx)); // a sprite vertex needs another 32 bytes
+	tactx_Recycle(ctx);
+}
+
+static void testStrip64AndRecovery(TestRenderer& gpu)
+{
+	const auto before = gpu.lookups;
+	Strip64 strip;
+	auto *bad = tactx_Alloc();
+	strip.vertices[2].pcw.EndOfStrip = 0;
+	strip.write(bad->tad);
+	assert(!ta_capture_inputs(bad)); // EOL inside a 64-byte polygon strip
+	strip.vertices[2].pcw.EndOfStrip = 1;
+	strip.write(bad->tad);
+	bad->tad.thd_data -= 2 * sizeof(Ta_Dma); // missing final color half and EOL
+	assert(!ta_capture_inputs(bad) && gpu.lookups == before);
+
+	strip.write(bad->tad);
+	assert(ta_capture_inputs(bad));
+	bad->rend.inputs.textures.at(0).tcw.full ^= 1;
+	try {
+		ta_parse(bad, true);
+		assert(false && "sceneTexture accepted a mismatched TCW");
+	} catch (const RendererException& ex) {
+		assert(std::strcmp(ex.what(), "TA texture order mismatch") == 0);
+	}
+
+	// Allocate before recycling so that the next parser entry must use a
+	// different context. Its vd_ctx == nullptr check must still succeed.
+	auto *fresh = tactx_Alloc();
+	tactx_Recycle(bad);
+	strip.write(fresh->tad);
+	assert(ta_capture_inputs(fresh));
+	ta_parse(fresh, true);
+	assert(fresh->rend.inputs.next == 1 && gpu.lookups == before + 2);
+	assert(fresh->rend.global_param_op.at(1).count == 3 && fresh->rend.verts.size() == 7);
+	tactx_Recycle(fresh);
+}
+
 int main()
 {
 	settings.platform.vram_mask = 8_MB - 1;
@@ -522,8 +853,12 @@ int main()
 	testActiveStop();
 	testTransfer();
 	testLateInputs();
+	testCapturedInputs(gpu);
+	testStrip64AndRecovery(gpu);
+	testDeferredCommands(gpu);
+	testInvalidateCommands(gpu);
 	tactx_Term();
 	renderer = nullptr;
 	std::printf("PVR: %d STARTRENDER, %d IRQ, %d TA recycled, %u skipped, %u submitted, %u cancelled\n",
-			scheduled, interrupts, recycled, fskip, submissions, cancellations);
+			scheduled, interrupts, recycledSH4 + recycledGL, fskip, submissions, cancellations);
 }

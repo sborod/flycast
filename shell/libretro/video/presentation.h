@@ -7,7 +7,8 @@ namespace lr::video {
 bool configure(unsigned command, void *data);
 bool open(unsigned width, unsigned height);
 bool start();
-bool barrier(bool discard);
+bool waitForGuest();
+void beforeOptionChange();
 void stop();
 void close();
 bool failed();

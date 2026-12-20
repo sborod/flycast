@@ -284,6 +284,7 @@ struct rend_context
 		std::vector<Texture> textures;
 		RenderPass region{};
 		size_t next = 0;
+		bool collected = false;
 		bool captured = false;
 	} inputs;
 #endif
@@ -306,7 +307,7 @@ struct rend_context
 	void Clear()
 	{
 #ifdef LIBRETRO_FRAME_CLOCK
-		inputs.captured = false;
+		inputs.collected = inputs.captured = false;
 		inputs.textures.clear();
 		draw = {};
 #endif

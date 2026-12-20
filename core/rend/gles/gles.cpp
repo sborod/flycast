@@ -1134,14 +1134,34 @@ void OpenGLRenderer::FinishScene(TA_context *ctx)
 // Only the primary texture is sampled by the non-OIT GLES DrawStrips path.
 static void visitTextures(rend_context& ctx, void (TextureCacheData::*action)())
 {
+	if (ctx.inputs.captured)
+	{
+		for (auto& t : ctx.inputs.textures)
+			if (t.handle != nullptr)
+				(static_cast<TextureCacheData *>(t.handle)->*action)();
+		return;
+	}
 	for (auto *list : { &ctx.global_param_op, &ctx.global_param_pt, &ctx.global_param_tr })
 		for (const PolyParam& poly : *list)
 			if (poly.texture != nullptr)
 				(static_cast<TextureCacheData *>(poly.texture)->*action)();
 }
 
+bool OpenGLRenderer::DeferCommands(TA_context *ctx) noexcept
+{
+	verify(!deferredCommands && !deferred.draw.deferred);
+	visitTextures(ctx->rend, &TextureCacheData::retain);
+	retainedFog = fogTextureId;
+	retainedPalette = paletteTextureId;
+	ctx->rend.draw.deferred = true;
+	deferredCommands.reset(ctx);
+	gl.rendContext = nullptr;
+	return true;
+}
+
 void OpenGLRenderer::DeferScreen()
 {
+	verify(!deferredCommands && !deferred.draw.deferred);
 	// Keep just the parsed scene. Return the TA command buffers immediately
 	// and reuse the vector capacities from the previously deferred scene.
 	std::swap(deferred, *gl.rendContext);
@@ -1154,7 +1174,8 @@ void OpenGLRenderer::DeferScreen()
 
 void OpenGLRenderer::ResolveScreen(bool draw)
 {
-	if (!deferred.draw.deferred)
+	auto& scene = deferredCommands ? deferredCommands->rend : deferred;
+	if (!scene.draw.deferred)
 		return;
 	if (draw)
 	{
@@ -1165,22 +1186,41 @@ void OpenGLRenderer::ResolveScreen(bool draw)
 			glBindTexture(GL_TEXTURE_2D, palette);
 			glActiveTexture(GL_TEXTURE0);
 		};
+		auto restore = [&] {
+			gl.rendContext = nullptr;
+			bindTables(fogTextureId, paletteTextureId);
+			restoreCurrentFramebuffer();
+		};
 		saveCurrentFramebuffer();
 		bindTables(retainedFog, retainedPalette);
-		gl.rendContext = &deferred;
-		renderFrame(deferred.framebufferWidth, deferred.framebufferHeight);
-		gl.rendContext = nullptr;
-		bindTables(fogTextureId, paletteTextureId);
-		restoreCurrentFramebuffer();
+		gl.rendContext = &scene;
+		try {
+			if (deferredCommands)
+				FinishScene(deferredCommands.get());
+			if (!renderFrame(scene.framebufferWidth, scene.framebufferHeight))
+				throw RendererException("Could not restore the deferred screen");
+		} catch (...) {
+			restore();
+			releaseDeferred(scene);
+			throw;
+		}
+		restore();
 	}
-	visitTextures(deferred, &TextureCacheData::release);
+	releaseDeferred(scene);
+}
+
+void OpenGLRenderer::releaseDeferred(rend_context& scene)
+{
+	visitTextures(scene, &TextureCacheData::release);
 	if (retainedFog != fogTextureId)
 		glcache.DeleteTextures(1, &retainedFog);
 	if (retainedPalette != paletteTextureId)
 		glcache.DeleteTextures(1, &retainedPalette);
 	retainedFog = retainedPalette = 0;
-	deferred.draw.deferred = false;
-	deferred.Clear();
+	if (deferredCommands)
+		deferredCommands.reset();
+	else
+		deferred.Clear();
 }
 #endif
 

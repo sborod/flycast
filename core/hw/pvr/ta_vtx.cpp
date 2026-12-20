@@ -1185,13 +1185,13 @@ static void getRegionTileClipping(u32& xmin, u32& xmax, u32& ymin, u32& ymax);
 static void getRegionSettings(int passNumber, RenderPass& pass);
 
 #ifdef LIBRETRO_FRAME_CLOCK
-// Walk headers only. Resolve the texture dependencies in command order while
-// guest memory is stable, then decode vertices and sort on the GL worker.
+// The header walk needs only the new TA context and the guest region array.
+// It can overlap drawing the previous scene. Only GL resolves the handles.
 // Multi-pass, split or noncanonical streams use the synchronous parser.
-bool ta_capture_inputs(TA_context *ctx)
+bool ta_collect_inputs(TA_context *ctx)
 {
 	auto& inputs = ctx->rend.inputs;
-	inputs.captured = false;
+	inputs.collected = inputs.captured = false;
 	if (ctx->nextContext || settings.platform.isNaomi2())
 		return false;
 	inputs.next = 0;
@@ -1204,7 +1204,7 @@ bool ta_capture_inputs(TA_context *ctx)
 	const auto& types = TaTypeLut::instance();
 	u32 list = ListType_None;
 	unsigned vertexSize = 0;
-	bool strip = false;
+	bool strip = false, polygon = false;
 	while (data < end)
 	{
 		const PCW pcw = data->pcw;
@@ -1222,6 +1222,7 @@ bool ta_capture_inputs(TA_context *ctx)
 		case ParamType_Polygon_or_Modifier_Volume:
 		case ParamType_Sprite:
 		{
+			polygon = false;
 			if (list == ListType_None)
 				list = pcw.ListType;
 			if (list > ListType_Punch_Through)
@@ -1237,6 +1238,7 @@ bool ta_capture_inputs(TA_context *ctx)
 				vertexSize = SZ64;
 			else
 			{
+				polygon = true;
 				const u32 type = types.table[pcw.obj_ctrl];
 				if (type == TaTypeLut::INVALID_TYPE || u8(type >> 8) >= 3)
 					return false; // two-volume headers have additional inputs
@@ -1259,7 +1261,7 @@ bool ta_capture_inputs(TA_context *ctx)
 				return false;
 			size = vertexSize;
 			// Sprites and modifier volumes do not use polygon strips.
-			strip = !pcw.EndOfStrip && !IsModVolList(list) && vertexSize == SZ32;
+			strip = polygon && !pcw.EndOfStrip;
 			break;
 		default:
 			return false;
@@ -1271,6 +1273,16 @@ bool ta_capture_inputs(TA_context *ctx)
 	if (strip)
 		return false;
 	getRegionSettings(0, inputs.region);
+	inputs.collected = true;
+	return true;
+}
+
+bool ta_capture_inputs(TA_context *ctx)
+{
+	auto& inputs = ctx->rend.inputs;
+	if (!inputs.collected && !ta_collect_inputs(ctx))
+		return false;
+	inputs.collected = false;
 	for (auto& t : inputs.textures)
 		t.handle = renderer->GetTexture(t.tsp, t.tcw);
 	inputs.captured = true;
@@ -1333,6 +1345,11 @@ void setTileClipping(rend_context& ctx)
 static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 {
 	verify(vd_ctx == nullptr);
+	// A mismatched captured texture can abort decoding. Never leave the
+	// parser pointing at a context that is about to return to the pool.
+	struct ResetContext {
+		~ResetContext() { vd_ctx = nullptr; }
+	} resetContext;
 	vd_ctx = ctx;
 
 	ta_parse_reset();
@@ -1393,8 +1410,6 @@ static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 		childCtx = childCtx->nextContext;
 		pass++;
 	}
-
-	vd_ctx = nullptr;
 }
 
 static void ta_parse_naomi2(TA_context* ctx, bool primRestart)

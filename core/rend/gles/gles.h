@@ -543,6 +543,7 @@ struct OpenGLRenderer : Renderer
 #ifdef LIBRETRO_FRAME_CLOCK
 	bool CanDeferScreen() const override { return config::RendererType == RenderType::OpenGL; }
 	void FinishScene(TA_context *ctx) override;
+	bool DeferCommands(TA_context *ctx) noexcept override;
 	void DeferScreen() override;
 	void ResolveScreen(bool draw) override;
 #endif
@@ -599,7 +600,9 @@ protected:
 private:
 #ifdef LIBRETRO_FRAME_CLOCK
 	rend_context deferred{};
+	std::unique_ptr<TA_context, decltype(&tactx_Recycle)> deferredCommands{nullptr, tactx_Recycle};
 	GLuint retainedFog = 0, retainedPalette = 0;
+	void releaseDeferred(rend_context& scene);
 #endif
 	bool renderFrame(int width, int height);
 

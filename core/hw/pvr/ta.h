@@ -16,6 +16,7 @@ void ta_vtx_data(const SQBuffer *data, u32 size);
 
 void ta_parse(TA_context *ctx, bool primRestart);
 #ifdef LIBRETRO_FRAME_CLOCK
+bool ta_collect_inputs(TA_context *ctx);
 bool ta_capture_inputs(TA_context *ctx);
 #endif
 

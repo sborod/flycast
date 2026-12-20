@@ -124,17 +124,19 @@ bool start()
 	return answer.get();
 }
 
-bool barrier(bool discard)
+bool waitForGuest()
 {
-	if (!opened)
-		return true;
-	if (worker.joinable() && !workerFailed)
-		rend_worker_barrier();
 	// A save depends on guest memory, not on completion of a screen-only
 	// fence. The DMA reader owns its storage independently until presentation.
-	if (discard)
-		fcvideo::drain(true);
+	if (worker.joinable() && !workerFailed)
+		rend_worker_wait();
 	return !failed();
+}
+
+void beforeOptionChange()
+{
+	if (worker.joinable() && !workerFailed)
+		rend_worker_barrier();
 }
 
 void stop()
@@ -142,7 +144,11 @@ void stop()
 	if (worker.joinable())
 	{
 		if (!workerFailed)
+		{
+			// Discard the pending base on GL without decoding it on reset/load.
+			rend_invalidate_screen();
 			rend_worker_barrier();
+		}
 		rend_worker_stop();
 		worker.join();
 	}

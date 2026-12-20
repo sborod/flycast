@@ -18,6 +18,7 @@
 #ifdef LIBRETRO_FRAME_CLOCK
 #include "frame_worker.h"
 #include "pvr_mem.h"
+#include "ta.h"
 #include <bitset>
 #include <chrono>
 #include <memory>
@@ -88,12 +89,12 @@ struct ScreenHistory
 	{
 		if (!deferred)
 			return;
-		draw = draw && pending.address != ~0u;
+		const ScreenBase base = std::exchange(pending, {});
+		deferred = false;
+		draw = draw && base.address != ~0u;
 		renderer->ResolveScreen(draw);
 		if (draw)
-			drawn = pending;
-		pending = {};
-		deferred = false;
+			drawn = base;
 	}
 } screens;
 
@@ -186,7 +187,15 @@ void renderTA(TA_context *ctx)
 	// Borrow memory from STARTRENDER until the last guest read. A screen
 	// with immutable draw state can then finish on GL while SH4 continues.
 	const auto sent = WorkClock::now();
-	worker.run([ctx, screen, complete, &pending, &owner] {
+	const bool omitted = screen && !pending.reserved;
+	// With the screen still busy we often arrive while the GL worker is
+	// finishing the previous draw. Scan the incoming list on SH4 in parallel.
+	if (omitted)
+		ta_collect_inputs(ctx);
+	const auto dispatch = WorkClock::now();
+	stats.collectUs += elapsedUs(sent);
+	worker.run([ctx, screen, complete, &pending, &owner, dispatch] {
+		stats.dispatchUs += elapsedUs(dispatch);
 		decltype(owner) lifetime(nullptr, tactx_Recycle);
 		auto& rc = ctx->rend;
 		ScreenReservation target{ std::exchange(pending.reserved, false) };
@@ -215,6 +224,13 @@ void renderTA(TA_context *ctx)
 			lifetime = std::move(owner);
 			++stats.async;
 			worker.releaseInputs();
+			if (!target.reserved && rc.inputs.captured && renderer->DeferCommands(ctx))
+			{
+				lifetime.release(); // ownership transferred to the renderer
+				screens.pending = nextBase;
+				screens.deferred = true;
+				return;
+			}
 			renderer->FinishScene(ctx);
 		}
 		if (screen && !target.reserved)
@@ -235,7 +251,10 @@ void renderTA(TA_context *ctx)
 			target.submit();
 		}
 	});
-	stats.commandUs += elapsedUs(sent);
+	const auto duration = elapsedUs(sent);
+	stats.commandUs += duration;
+	if (omitted)
+		stats.omittedUs += duration;
 }
 
 void renderScanout(const FramebufferInfo& info)
@@ -272,9 +291,16 @@ FrameWorkStats rend_take_work_stats()
 	return std::exchange(stats, {});
 }
 
+void rend_worker_wait()
+{
+	// A snapshot must not turn a pending screen into the current color
+	// buffer. A later patch may still target the previously drawn base.
+	worker.barrier();
+}
+
 void rend_worker_barrier()
 {
-	worker.barrier();
+	rend_worker_wait();
 	if (screens.deferred)
 		// Before changing renderer options, finish the private color buffer
 		// using the old settings. This never writes the DMA-BUF.
@@ -1018,7 +1044,7 @@ void rend_allow_rollback()
 void rend_start_rollback()
 {
 #ifdef LIBRETRO_FRAME_CLOCK
-	rend_worker_barrier();
+	rend_worker_wait();
 #else
 	if (config::ThreadedRendering)
 		vramRollback.Wait();

@@ -75,8 +75,10 @@
 #ifdef LIBRETRO_FRAME_CLOCK
 #include "timing/frame_clock.h"
 #include "timing/frame_stats.h"
+#include "video/geometry.h"
 #include "video/presentation.h"
 #include "hw/pvr/spg.h"
+#include "rend/transform_matrix.h"
 #include <cfenv>
 #include <thread>
 #endif
@@ -791,9 +793,15 @@ static void setGameGeometry(retro_game_geometry& geometry)
 	if (rotate_screen)
 		geometry.aspect_ratio = 1 / geometry.aspect_ratio;
 
+#ifdef LIBRETRO_FRAME_CLOCK
+	// The frontend rotates the delivered pixels after presentation.
+	geometry.max_width = maxFramebufferWidth;
+	geometry.max_height = maxFramebufferHeight;
+#else
 	// Use same height for rotation potential
 	geometry.max_width = std::max(maxFramebufferWidth, framebufferWidth);
 	geometry.max_height = geometry.max_width;
+#endif
 
 	// Avoid gigantic window size at startup
 	geometry.base_width = 640;
@@ -1399,6 +1407,7 @@ static void runField()
 		emu.run();
 	}
 	const u64 after = sh4_sched_now64();
+	frameStats.endField();
 	frameClock.finish(before, after);
 	if (lr::video::failed())
 		throw FlycastException("Video submission failed");
@@ -1428,7 +1437,7 @@ void retro_run()
 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
 	{
 #ifdef LIBRETRO_FRAME_CLOCK
-		lr::video::barrier(false);
+		lr::video::beforeOptionChange();
 #endif
 		update_variables(false);
 	}
@@ -2643,8 +2652,17 @@ bool retro_load_game(const struct retro_game_info *game)
 	set_variable_visibility();
 
 #ifdef LIBRETRO_FRAME_CLOCK
-	const unsigned extent = unsigned(config::RenderResolution) * 16 / 9;
-	if (!lr::video::open(extent, extent))
+	// Widescreen and full framebuffer emulation can change during play
+	// unless forced by the game. A rotated game has widescreen disabled.
+	const auto limits = lr::video::outputLimits(config::RenderResolution, !rotate_game,
+			config::EmulateFramebuffer && config::EmulateFramebuffer.isReadOnly());
+	maxFramebufferWidth = limits.width;
+	maxFramebufferHeight = limits.height;
+	// Use the nominal geometry for duplicates until the first image arrives.
+	framebufferWidth = 640;
+	framebufferHeight = 480;
+	framebufferAspectRatio = getOutputFramebufferAspectRatio();
+	if (!lr::video::open(maxFramebufferWidth, maxFramebufferHeight))
 	{
 		ERROR_LOG(RENDERER, "Unable to initialize the EGL presentation backend");
 		retro_unload_game();
@@ -2728,7 +2746,7 @@ bool retro_serialize(void *data, size_t size)
 #ifdef LIBRETRO_FRAME_CLOCK
 	// No restart: the caller holds the only permit to execute SH4. The GL
 	// worker must finish writes to guest memory before the snapshot starts.
-	if (!data || !frameValid || !lr::video::barrier(false))
+	if (!data || !frameValid || !lr::video::waitForGuest())
 		return false;
 	const u64 before = sh4_sched_now64();
 #else
@@ -2848,10 +2866,12 @@ void retro_get_system_av_info(retro_system_av_info *info)
 		environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
 	}
 
+#ifndef LIBRETRO_FRAME_CLOCK
 	framebufferWidth = config::RenderResolution * 16 / 9;
 	framebufferHeight = config::RenderResolution;
 	maxFramebufferWidth = std::max(maxFramebufferWidth, framebufferWidth);
 	maxFramebufferHeight = std::max(maxFramebufferHeight, framebufferHeight);
+#endif
 	setAVInfo(*info);
 }
 
@@ -2869,7 +2889,7 @@ void retro_set_controller_port_device(unsigned in_port, unsigned device)
 	if (in_port < MAPLE_PORTS && device_type[in_port] != (int)device)
 	{
 #ifdef LIBRETRO_FRAME_CLOCK
-		lr::video::barrier(false);
+		lr::video::waitForGuest();
 #endif
 		devices_need_refresh = true;
 		device_type[in_port] = device;
