@@ -60,8 +60,13 @@ Option<bool> ShowFPS("");
 Option<bool> RenderToTextureBuffer(CORE_OPTION_NAME "_enable_rttb");
 Option<bool> TranslucentPolygonDepthMask("");
 Option<bool> ModifierVolumes(CORE_OPTION_NAME "_volume_modifier_enable", true);
+#ifdef _OPENMP
 IntOption TextureUpscale(CORE_OPTION_NAME "_texupscale", 1);
 IntOption MaxFilteredTextureSize(CORE_OPTION_NAME "_texupscale_max_filtered_texture_size", 256);
+#else
+IntOption TextureUpscale("", 1);
+IntOption MaxFilteredTextureSize("", 256);
+#endif
 Option<float> ExtraDepthScale("", 1.f);
 Option<bool> CustomTextures(CORE_OPTION_NAME "_custom_textures");
 Option<bool> PreloadCustomTextures(CORE_OPTION_NAME "_preload_custom_textures");
@@ -73,7 +78,21 @@ Option<bool> Fog(CORE_OPTION_NAME "_fog", true);
 Option<bool> FloatVMUs("");
 Option<bool> Rotate90("");
 Option<bool> PerStripSorting("");
+#ifdef LIBRETRO_FRAME_CLOCK
+// The frame scheduler owns submission and decimation. Do not query or
+// override the frontend's preferences for the legacy render loop.
+Option<bool> DelayFrameSwapping("", false);
+Option<int> SkipFrame("", 0);
+Option<int> AutoSkipFrame("", 0);
+Option<bool> ThreadedRendering("", true);
+Option<bool> VblankPacing("", false);
+#else
 Option<bool> DelayFrameSwapping(CORE_OPTION_NAME "_delay_frame_swapping");
+Option<int> SkipFrame(CORE_OPTION_NAME "_frame_skipping");
+Option<int> AutoSkipFrame(CORE_OPTION_NAME "_auto_skip_frame", 0);
+Option<bool> ThreadedRendering(CORE_OPTION_NAME "_threaded_rendering", true);
+Option<bool> VblankPacing(CORE_OPTION_NAME "_vblank_pacing");
+#endif
 Option<bool> WidescreenGameHacks(CORE_OPTION_NAME "_widescreen_cheats");
 std::array<Option<int>, 4> CrosshairColor {
 	Option<int>(""),
@@ -81,15 +100,11 @@ std::array<Option<int>, 4> CrosshairColor {
 	Option<int>(""),
 	Option<int>(""),
 };
-Option<int> SkipFrame(CORE_OPTION_NAME "_frame_skipping");
 Option<int> MaxThreads("", 3);
-Option<int> AutoSkipFrame(CORE_OPTION_NAME "_auto_skip_frame", 0);
 Option<int> RenderResolution("", 480);
 Option<bool> IntegerScale("");
 Option<bool> LinearInterpolation("", true);
 Option<bool> VSync("", true);
-Option<bool> ThreadedRendering(CORE_OPTION_NAME "_threaded_rendering", true);
-Option<bool> VblankPacing(CORE_OPTION_NAME "_vblank_pacing");
 Option<int> AnisotropicFiltering(CORE_OPTION_NAME "_anisotropic_filtering");
 Option<int> TextureFiltering(CORE_OPTION_NAME "_texture_filtering");
 Option<bool> PowerVR2Filter(CORE_OPTION_NAME "_pvr2_filtering");
