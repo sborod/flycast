@@ -19,6 +19,7 @@
 #include "frame_worker.h"
 #include "pvr_mem.h"
 #include <bitset>
+#include <chrono>
 #include <memory>
 #include <utility>
 
@@ -56,6 +57,12 @@ static u32 fbAddrHistory[2] { 1, 1 };
 #ifdef LIBRETRO_FRAME_CLOCK
 namespace {
 FrameWorker worker;
+FrameWorkStats stats;
+using WorkClock = std::chrono::steady_clock;
+u64 elapsedUs(WorkClock::time_point start)
+{
+	return std::chrono::duration_cast<std::chrono::microseconds>(WorkClock::now() - start).count();
+}
 
 // GLES keeps one scene color buffer across draws. A deferred screen has
 // not overwritten it: A -> deferred B -> patch A must still find A.
@@ -163,15 +170,25 @@ void renderTA(TA_context *ctx)
 	if (screen)
 	{
 		complete = renderer->CanDeferScreen() && fullScreen(rc);
+		++stats.screens;
+		stats.full += complete;
+		const auto start = WorkClock::now();
 		pending.reserved = retro_reserve_screen(!complete);
+		stats.reserveUs += elapsedUs(start);
+		stats.omitted += !pending.reserved;
 		if (!pending.reserved && !complete)
 			return; // required reservation interrupted by frontend failure
 	}
+	else
+		stats.textures += rc.isRTT;
 	palette_update();
 
-	// There is no SH4/DMA exclusion at RENDER_DONE. Block here, at
-	// STARTRENDER, through texture upload, late reads and any VRAM writeback.
-	worker.run([&] {
+	// Borrow memory from STARTRENDER until the last guest read. A screen
+	// with immutable draw state can then finish on GL while SH4 continues.
+	const auto sent = WorkClock::now();
+	worker.run([ctx, screen, complete, &pending, &owner] {
+		decltype(owner) lifetime(nullptr, tactx_Recycle);
+		auto& rc = ctx->rend;
 		ScreenReservation target{ std::exchange(pending.reserved, false) };
 		int w, h;
 		getScaledFramebufferSize(rc, w, h);
@@ -190,7 +207,16 @@ void renderTA(TA_context *ctx)
 			++FrameCount;
 		const ScreenBase nextBase { rc.fb_W_SOF1, rc.framebufferWidth,
 				rc.framebufferHeight, rc.fb_W_LINESTRIDE, rc.fb_W_CTRL.fb_packmode };
+		const auto start = WorkClock::now();
 		renderer->Process(ctx);
+		stats.prepareUs += elapsedUs(start);
+		if (screen && rc.draw.independent)
+		{
+			lifetime = std::move(owner);
+			++stats.async;
+			worker.releaseInputs();
+			renderer->FinishScene(ctx);
+		}
 		if (screen && !target.reserved)
 		{
 			// A later complete screen supersedes this one without a draw.
@@ -209,6 +235,7 @@ void renderTA(TA_context *ctx)
 			target.submit();
 		}
 	});
+	stats.commandUs += elapsedUs(sent);
 }
 
 void renderScanout(const FramebufferInfo& info)
@@ -237,6 +264,12 @@ void renderScanout(const FramebufferInfo& info)
 bool rend_worker_step()
 {
 	return worker.step();
+}
+
+FrameWorkStats rend_take_work_stats()
+{
+	// All writes by the worker happen before releasing guest inputs.
+	return std::exchange(stats, {});
 }
 
 void rend_worker_barrier()
@@ -268,6 +301,7 @@ void rend_worker_reset()
 
 void rend_invalidate_screen()
 {
+	worker.barrier();
 	screens.drawn = {};
 	screens.pending = {};
 }

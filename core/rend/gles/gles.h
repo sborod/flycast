@@ -542,6 +542,7 @@ struct OpenGLRenderer : Renderer
 	void RenderFramebuffer(const FramebufferInfo& info) override;
 #ifdef LIBRETRO_FRAME_CLOCK
 	bool CanDeferScreen() const override { return config::RendererType == RenderType::OpenGL; }
+	void FinishScene(TA_context *ctx) override;
 	void DeferScreen() override;
 	void ResolveScreen(bool draw) override;
 #endif

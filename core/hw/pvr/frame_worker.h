@@ -8,8 +8,8 @@
 #include <mutex>
 
 // One SH4 producer and one GL consumer. A command borrows the caller's TA,
-// registers and VRAM. Even on shutdown the caller must outlive a claimed
-// command. GPU completion and DMA-BUF ownership are separate from this gate.
+// registers and VRAM until completion or an explicit transfer of ownership.
+// GPU completion and DMA-BUF ownership are separate from this gate.
 class FrameWorker
 {
 public:
@@ -42,15 +42,26 @@ public:
 		changed.wait(lock, [this] { return command == nullptr; });
 	}
 
-	void run(const std::function<void()>& work)
+	void run(std::function<void()> work)
 	{
 		std::unique_lock<std::mutex> lock(mutex);
-		assert(command == nullptr);
+		changed.wait(lock, [this] { return command == nullptr; });
 		if (stopped)
 			return;
-		command = &work;
+		released = false;
+		command = std::move(work);
 		changed.notify_all();
-		changed.wait(lock, [this] { return command == nullptr; });
+		changed.wait(lock, [this] { return released || command == nullptr; });
+	}
+
+	// GL only. After this point the command owns all inputs and must not
+	// dereference the producer's stack or live guest memory.
+	void releaseInputs()
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		assert(claimed && !released);
+		released = true;
+		changed.notify_all();
 	}
 
 	bool step()
@@ -62,7 +73,7 @@ public:
 		claimed = true;
 		lock.unlock();
 		try {
-			(*command)();
+			command();
 		} catch (...) {
 			lock.lock();
 			stopped = true;
@@ -84,7 +95,8 @@ private:
 
 	std::mutex mutex;
 	std::condition_variable changed;
-	const std::function<void()> *command = nullptr;
+	std::function<void()> command;
+	bool released = false;
 	bool claimed = false;
 	bool stopped = true;
 };

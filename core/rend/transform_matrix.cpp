@@ -93,7 +93,7 @@ void TransformMatrix::CalcMatrices(const rend_context *renderingContext, int wid
 
 	int w, h;
 #ifdef LIBRETRO_FRAME_CLOCK
-	if (renderingContext->draw.deferred)
+	if (renderingContext->draw.deferred || renderingContext->draw.independent)
 	{
 		w = renderingContext->draw.viewport.x;
 		h = renderingContext->draw.viewport.y;

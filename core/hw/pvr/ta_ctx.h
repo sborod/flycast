@@ -271,8 +271,21 @@ struct rend_context
 		VO_BORDER_COL_type border;
 		u32 shadowScale, alphaRef;
 		glm::ivec2 viewport;
+		float shiftX, shiftY;
+		bool interlaced, vga, independent;
 		bool deferred;
 	} draw{};
+	struct SceneInputs {
+		struct Texture {
+			TSP tsp;
+			TCW tcw;
+			BaseTextureCacheData *handle;
+		};
+		std::vector<Texture> textures;
+		RenderPass region{};
+		size_t next = 0;
+		bool captured = false;
+	} inputs;
 #endif
 
 	std::vector<Vertex> verts;
@@ -292,6 +305,11 @@ struct rend_context
 
 	void Clear()
 	{
+#ifdef LIBRETRO_FRAME_CLOCK
+		inputs.captured = false;
+		inputs.textures.clear();
+		draw = {};
+#endif
 		idx.clear();
 		global_param_op.clear();
 		global_param_pt.clear();

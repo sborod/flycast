@@ -12,6 +12,9 @@
 #include "emulator.h"
 #include "naomi2.h"
 #include "oslib/i18n.h"
+#ifdef LIBRETRO_FRAME_CLOCK
+#include "rend/osd.h"
+#endif
 
 #ifdef TEST_AUTOMATION
 #include "cfg/cfg.h"
@@ -1074,6 +1077,20 @@ void OpenGLRenderer::Process(TA_context* ctx)
 	draw.border = VO_BORDER_COL;
 	draw.shadowScale = FPU_SHAD_SCALE.scale_factor;
 	draw.alphaRef = PT_ALPHA_REF;
+	draw.independent = false;
+	if (!ctx->rend.isRTT && !config::EmulateFramebuffer)
+	{
+		getPvrFramebufferSize(ctx->rend, draw.viewport.x, draw.viewport.y);
+		getVideoShift(draw.shiftX, draw.shiftY);
+		draw.interlaced = SPG_CONTROL.interlace;
+		draw.vga = FB_R_CTRL.vclk_div && !draw.interlaced;
+		// VMU and gun overlays access mutable device state. Keep exclusive
+		// access through their draw when they are enabled.
+		draw.independent = CanDeferScreen() && settings.platform.isConsole();
+		for (int i = 0; i < 4; ++i)
+			if (vmu_lcd_status[2*i] || crosshairNeeded(i))
+				draw.independent = false;
+	}
 #endif
 	gl.rendContext = &ctx->rend;
 	if (resetTextureCache) {
@@ -1100,10 +1117,20 @@ void OpenGLRenderer::Process(TA_context* ctx)
 	}
 	if (!ctx->rend.isRTT && ctx->rend.swapInterval > 0)
 		GraphicsContext::Instance()->setSwapInterval(ctx->rend.swapInterval);
+#ifdef LIBRETRO_FRAME_CLOCK
+	if (draw.independent && ta_capture_inputs(ctx))
+		return;
+#endif
 	ta_parse(ctx, gl.prim_restart_fixed_supported || gl.prim_restart_supported);
 }
 
 #ifdef LIBRETRO_FRAME_CLOCK
+void OpenGLRenderer::FinishScene(TA_context *ctx)
+{
+	if (ctx->rend.inputs.captured)
+		ta_parse(ctx, gl.prim_restart_fixed_supported || gl.prim_restart_supported);
+}
+
 // Only the primary texture is sampled by the non-OIT GLES DrawStrips path.
 static void visitTextures(rend_context& ctx, void (TextureCacheData::*action)())
 {
@@ -1119,7 +1146,6 @@ void OpenGLRenderer::DeferScreen()
 	// and reuse the vector capacities from the previously deferred scene.
 	std::swap(deferred, *gl.rendContext);
 	gl.rendContext = nullptr;
-	getPvrFramebufferSize(deferred, deferred.draw.viewport.x, deferred.draw.viewport.y);
 	deferred.draw.deferred = true;
 	visitTextures(deferred, &TextureCacheData::retain);
 	retainedFog = fogTextureId;
@@ -1299,7 +1325,12 @@ bool OpenGLRenderer::renderFrame(int width, int height)
 		this->width = width;
 		this->height = height;
 #ifdef LIBRETRO_FRAME_CLOCK
-		if (!draw.deferred)
+		if (!config::EmulateFramebuffer)
+		{
+			gl.ofbo.shiftX = draw.shiftX;
+			gl.ofbo.shiftY = draw.shiftY;
+		}
+		else
 #endif
 		getVideoShift(gl.ofbo.shiftX, gl.ofbo.shiftY);
 #ifdef LIBRETRO
@@ -1466,6 +1497,9 @@ bool OpenGLRenderer::Render()
 	{
 		frameRendered = true;
 		clearLastFrame = false;
+#ifdef LIBRETRO_FRAME_CLOCK
+		if (!gl.rendContext->draw.independent)
+#endif
 		drawOSD();
 		renderVideoRouting();
 	}

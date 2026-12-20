@@ -477,6 +477,31 @@ static void testLateInputs()
 	FB_R_CTRL.vclk_div = 1;
 }
 
+static void testTransfer()
+{
+	FrameWorker gate;
+	gate.reset();
+	std::promise<void> finishDraw;
+	auto done = finishDraw.get_future();
+	std::atomic<unsigned> order{0};
+	std::thread consumer([&] { while (gate.step()) {} });
+	auto job = std::make_shared<int>(17);
+	std::weak_ptr<int> lease = job;
+	gate.run([&, scene = std::move(job)] {
+		order = 1;
+		gate.releaseInputs();
+		done.wait();
+		assert(*scene == 17);
+		order = 2;
+	});
+	assert(!job && !lease.expired() && order == 1);
+	finishDraw.set_value();
+	gate.run([&] { assert(order == 2 && lease.expired()); });
+	gate.barrier();
+	gate.stop();
+	consumer.join();
+}
+
 int main()
 {
 	settings.platform.vram_mask = 8_MB - 1;
@@ -495,6 +520,7 @@ int main()
 	testReset(gpu);
 	testErrors();
 	testActiveStop();
+	testTransfer();
 	testLateInputs();
 	tactx_Term();
 	renderer = nullptr;

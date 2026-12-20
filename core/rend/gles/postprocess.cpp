@@ -276,6 +276,16 @@ GLuint PostProcessor::getFramebuffer(int width, int height)
 
 void PostProcessor::render(GLuint output_fbo)
 {
+#ifdef LIBRETRO_FRAME_CLOCK
+	const auto *saved = gl.rendContext ? &gl.rendContext->draw : nullptr;
+	const auto border = saved ? saved->border : VO_BORDER_COL;
+	const bool interlaced = saved ? saved->interlaced : SPG_CONTROL.interlace;
+	const bool vga = saved ? saved->vga : FB_R_CTRL.vclk_div && !interlaced;
+#else
+	const auto border = VO_BORDER_COL;
+	const bool interlaced = SPG_CONTROL.interlace;
+	const bool vga = FB_R_CTRL.vclk_div && !interlaced;
+#endif
 	glcache.Disable(GL_SCISSOR_TEST);
 	glcache.Disable(GL_DEPTH_TEST);
 	glcache.Disable(GL_STENCIL_TEST);
@@ -289,7 +299,7 @@ void PostProcessor::render(GLuint output_fbo)
 		{
 			glBindFramebuffer(GL_FRAMEBUFFER, output_fbo);
 			glViewport(0, 0, framebuffer->getWidth(), framebuffer->getHeight());
-			glcache.ClearColor(VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f);
+			glcache.ClearColor(border.red(), border.green(), border.blue(), 1.f);
 			glClear(GL_COLOR_BUFFER_BIT);
 			glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 			glcache.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -311,7 +321,7 @@ void PostProcessor::render(GLuint output_fbo)
 #ifndef GLES2
 			framebuffer->bind(GL_READ_FRAMEBUFFER);
 			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, output_fbo);
-			glcache.ClearColor(VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f);
+			glcache.ClearColor(border.red(), border.green(), border.blue(), 1.f);
 			glClear(GL_COLOR_BUFFER_BIT);
 			glBlitFramebuffer(-gl.ofbo.shiftX, -gl.ofbo.shiftY, framebuffer->getWidth() - gl.ofbo.shiftX, framebuffer->getHeight() - gl.ofbo.shiftY,
 					0, framebuffer->getHeight(), framebuffer->getWidth(), 0,
@@ -324,20 +334,17 @@ void PostProcessor::render(GLuint output_fbo)
 
 	if (gl.rendContext == nullptr)
 		// Framebuffer render: no dithering
-		PostProcessShader::select(false,
-				SPG_CONTROL.interlace,
-				FB_R_CTRL.vclk_div == 1 && SPG_CONTROL.interlace == 0);
+		PostProcessShader::select(false, interlaced, vga);
 	else
 		PostProcessShader::select(gl.rendContext->fb_W_CTRL.fb_dither == 1 && gl.rendContext->fb_W_CTRL.fb_packmode <= 3 && !config::EmulateFramebuffer,
-				SPG_CONTROL.interlace,
-				FB_R_CTRL.vclk_div == 1 && SPG_CONTROL.interlace == 0);
+				interlaced, vga);
 	vertexArray.bind(vertexBuffer.get());
 
 	glBindFramebuffer(GL_FRAMEBUFFER, output_fbo);
 	glActiveTexture(GL_TEXTURE0);
 	glcache.BindTexture(GL_TEXTURE_2D, framebuffer->getTexture());
 
-	glcache.ClearColor(VO_BORDER_COL.red(), VO_BORDER_COL.green(), VO_BORDER_COL.blue(), 1.f);
+	glcache.ClearColor(border.red(), border.green(), border.blue(), 1.f);
 	glClear(GL_COLOR_BUFFER_BIT);
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 	GlVertexArray::unbind();

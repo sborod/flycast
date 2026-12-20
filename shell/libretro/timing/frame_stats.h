@@ -3,6 +3,7 @@
 
 #include "frame_clock.h"
 #include "../retro_audio.h"
+#include "hw/pvr/Renderer_if.h"
 #include <libretro.h>
 
 namespace lr {
@@ -21,6 +22,7 @@ public:
 			cycles = 0;
 			images = 0;
 			audio = retro_audio_stats();
+			rend_take_work_stats();
 		}
 	}
 
@@ -36,6 +38,11 @@ public:
 		if (log && elapsed > 0)
 		{
 			auto end = retro_audio_stats();
+			const auto work = rend_take_work_stats();
+			log(RETRO_LOG_INFO, "Flycast frame clock: screen=%u full=%u omitted=%u async=%u rtt=%u "
+					"reserve=%.3fms process=%.3fms handoff=%.3fms per run\n",
+					work.screens, work.full, work.omitted, work.async, work.textures,
+					work.reserveUs / 1000. / calls, work.prepareUs / 1000. / calls, work.commandUs / 1000. / calls);
 			log(RETRO_LOG_INFO, "Flycast frame clock: %u calls, %u images, %llu cycles in %.6fs, SH4 %.2f%%, "
 					"PCM generated=%llu accepted=%llu dropped=%llu queued=%llu\n",
 					calls, images, (unsigned long long)cycles, elapsed, 100. * cycles / frequency / elapsed,
