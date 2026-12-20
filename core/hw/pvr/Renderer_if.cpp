@@ -112,7 +112,10 @@ void retainResidentOnGL()
 	if (!residentScene)
 		return;
 	const auto& rc = residentScene->rend;
-	verify(!screens.deferred);
+	// A complete replacement captured during RTT supersedes the old base.
+	// Its bindings had to survive the pass. Release them on GL before
+	// pinning the new versions, including any overlapping destination.
+	screens.resolve(false);
 	if (!renderer->DeferCommands(residentScene.get()))
 		throw RendererException("Renderer rejected captured screen");
 	residentScene.release();
@@ -244,7 +247,7 @@ void renderTA(TA_context *ctx)
 	// With the screen still busy we often arrive while the GL worker is
 	// finishing the previous draw. Scan the incoming list on SH4 in parallel.
 	const bool afterTexture = complete && pending.reserved && window.destination;
-	if ((omitted || afterTexture) && ta_collect_inputs(ctx) && (window.open || afterTexture)
+	if ((omitted || afterTexture) && ta_collect_inputs(ctx) && window.open
 			&& renderer->CaptureResident(ctx, window.destination))
 	{
 		int w, h;
@@ -313,7 +316,7 @@ void renderTA(TA_context *ctx)
 			if (screen && target.reserved)
 				captureWindow = {true, nullptr};
 			else if (gpuOnly && rc.draw.gpuTarget)
-				captureWindow = {!screens.deferred, rc.draw.gpuTarget};
+				captureWindow = {true, rc.draw.gpuTarget};
 			worker.releaseInputs();
 			if (screen && !target.reserved && rc.inputs.captured && renderer->DeferCommands(ctx))
 			{

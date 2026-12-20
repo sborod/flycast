@@ -727,6 +727,60 @@ static void testPendingTexture(TestRenderer& gpu)
 	worker.join();
 }
 
+static void testReplaceDuringTexture(TestRenderer& gpu)
+{
+	auto worker = startWorker();
+	TextureCacheData texture(TSP{}, TCW{}, 0);
+	gpu.destination = &texture;
+	enum class Next { Patch, Options, Reset };
+	for (auto next : {Next::Patch, Next::Options, Next::Reset})
+	{
+		startRender(0, 50); // DMA still owns the screen
+		startCaptured(51);
+		rend_worker_wait();
+		expectTrace({{Captured, 51}, {Held, 51}});
+		const auto before = gpu.resident, dropped = gpu.dropped;
+		gpu.allowResident = true;
+		std::promise<void> finish;
+		gpu.resume = finish.get_future();
+		prepareRender(0x1000000, 52);
+		Strip64{}.write(ta_tad);
+		dispatchRender(0);
+		startCaptured(53); // must return while 52 is blocked and 51 still pinned
+		assert(gpu.resident == before + 1);
+		expectTrace({{Captured, 52}});
+		finish.set_value();
+		rend_worker_wait(); // save drains RTT without touching either scene
+		expectTrace({{Parsed, 52}, {Drawn, 52}, {Recycled, 52}});
+		assert(gpu.commands && gpu.commands->rend.fog_clamp_min.full == 51);
+		if (next == Next::Reset)
+			rend_invalidate_screen();
+		else if (next == Next::Options)
+		{
+			rend_worker_barrier();
+			assert(gpu.base == 53 && !gpu.commands);
+		}
+		finishRead();
+		startRender(0x10000, 54, true);
+		assert(gpu.dropped == dropped + 1 && !gpu.commands && gpu.patch == 54);
+		if (next == Next::Reset)
+		{
+			expectTrace({{Recycled, 51}});
+			assert(gpu.base == 0);
+		}
+		else
+		{
+			expectTrace({{Recycled, 51}, {Held, 53}, {Parsed, 53}, {Recycled, 53}});
+			assert(gpu.base == 53);
+		}
+		gpu.allowResident = false;
+		finishRead();
+	}
+	gpu.destination = nullptr;
+	rend_worker_stop();
+	worker.join();
+}
+
 static void testScreenAfterTexture(TestRenderer& gpu)
 {
 	auto worker = startWorker();
@@ -913,6 +967,7 @@ static void testLateInputs()
 	texture.release();
 	assert(deleted == std::vector<GLuint>{5});
 	texture.retain();
+	assert(texture.binding(true).texID == 6 && !texture.binding(true).gpuPalette);
 	texture.release();
 	assert(deleted.size() == 1);
 
@@ -1076,6 +1131,7 @@ int main()
 	testGpuTexture(gpu);
 	testResidentScene(gpu);
 	testPendingTexture(gpu);
+	testReplaceDuringTexture(gpu);
 	testScreenAfterTexture(gpu);
 	testFailedTexture();
 	testInvalidateCommands(gpu);
