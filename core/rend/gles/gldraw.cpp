@@ -3,6 +3,9 @@
 #include "quad.h"
 #include "rend/osd.h"
 #include "naomi2.h"
+#ifdef LIBRETRO_FRAME_CLOCK
+#include "strip_visibility.h"
+#endif
 #ifdef LIBRETRO
 #include "postprocess.h"
 #include "vmu_xhair.h"
@@ -294,6 +297,11 @@ void DrawList(const std::vector<PolyParam>& gply, int first, int count)
 	if (count == 0)
 		return;
 	const PolyParam* params = &gply[first];
+#ifdef LIBRETRO_FRAME_CLOCK
+	const gles::StripVisibility view(*gl.rendContext, ShaderUniforms.ndcMat,
+			{config::RendererType, settings.platform.isConsole(), gl.is_gles && gl.gl_major >= 3,
+			 gl.prim_restart_fixed_supported && gl.index_type == GL_UNSIGNED_INT, config::EmulateFramebuffer});
+#endif
 
 	glcache.Enable(GL_STENCIL_TEST);
 	glcache.StencilFunc(GL_ALWAYS,0,0);
@@ -308,8 +316,12 @@ void DrawList(const std::vector<PolyParam>& gply, int first, int count)
 			// depthFunc = never
 			continue;
 		SetGPState<Type,SortingEnabled>(params);
-		glDrawElements(GL_TRIANGLE_STRIP, params->count, gl.index_type,
-				(GLvoid*)(gl.get_index_size() * params->first)); glCheck();
+#ifdef LIBRETRO_FRAME_CLOCK
+		if (view.mayBeVisible(*params))
+#endif
+			glDrawElements(GL_TRIANGLE_STRIP, params->count, gl.index_type,
+					(GLvoid*)(gl.get_index_size() * params->first));
+		glCheck();
 	}
 }
 

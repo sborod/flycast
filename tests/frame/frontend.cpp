@@ -22,6 +22,7 @@ unsigned lastHash;
 double fps;
 bool reject;
 bool rally;
+bool pixelsTest;
 std::uint64_t pcmHash = 14695981039346656037ULL;
 unsigned nonzeroSamples;
 void require(bool condition, const char *why)
@@ -112,6 +113,13 @@ void video(const void *p, unsigned w, unsigned h, size_t pitch)
 	unsigned hash = 0;
 	for (unsigned i = 0; i < w*h; i += 83)
 		hash = hash * 33 + (pixels[i] & 0xffffff);
+	if (pixelsTest)
+	{
+		std::uint64_t full = 14695981039346656037ULL;
+		for (unsigned i = 0; i < w*h; ++i)
+			full = (full ^ (pixels[i] & 0xffffff)) * 1099511628211ULL;
+		std::printf("RGB %u %ux%u %016llx\n", calls, w, h, static_cast<unsigned long long>(full));
+	}
 	changes += lastHash != hash;
 	lastHash = hash;
 }
@@ -167,6 +175,7 @@ int main(int argc, char **argv)
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	reject = argc == 5 && std::strcmp(argv[4], "reject") == 0;
 	rally = argc == 5 && std::strcmp(argv[4], "rally") == 0;
+	pixelsTest = argc == 5 && std::strcmp(argv[4], "pixels") == 0;
 	owner = std::this_thread::get_id();
 	scratch = argv[1];
 	retro_set_environment(environment);
@@ -191,10 +200,19 @@ int main(int argc, char **argv)
 	const unsigned first = step();
 	require(avUpdates == 1, "missing AV update on load");
 	std::printf("first partial field %u\n", first);
-	if (rally)
+	if (rally || pixelsTest)
 	{
-		for (int i = 1; i < 1800; ++i)
+		for (int i = 1; i < (pixelsTest ? 90 : 1800); ++i)
+		{
+			// Give every draw time to finish for comparisons by field number.
+			// Timing and throughput are measured in the separate match runs.
+			if (pixelsTest)
+				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			const unsigned priorImages = images;
 			checkField(step());
+			if (pixelsTest && i >= 5)
+				require(images == priorImages + 1, "missing comparison frame");
+		}
 		require(images && changes, "no moving image");
 		reportAudio();
 		retro_unload_game();
