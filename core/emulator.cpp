@@ -919,6 +919,14 @@ void Emulator::loadstate(Deserializer& deser)
 		custom_texture.terminate();
 		custom_texture.init();
 	}
+#ifdef LIBRETRO_FRAME_CLOCK
+	else
+	{
+		// retro_unserialize has stopped GL submissions. Even preloaded images
+		// are copied asynchronously into cache entries invalidated by this load.
+		custom_texture.waitForPendingLoads();
+	}
+#endif
 #if FEAT_AREC == DYNAREC_JIT
 	aica::arm::recompiler::flush();
 #endif

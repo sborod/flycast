@@ -60,6 +60,9 @@ public:
 	bool isPreloading();
 	void addSource(std::unique_ptr<BaseCustomTextureSource> source);
 	void loadCustomTextureAsync(BaseTextureCacheData *texture_data);
+#ifdef LIBRETRO_FRAME_CLOCK
+	void waitForPendingLoads();
+#endif
 	void dumpTexture(BaseTextureCacheData* texture, int w, int h, void *src_buffer);
 	void terminate();
 	void getPreloadProgress(int& completed, int& total, size_t& loaded_size) const;
