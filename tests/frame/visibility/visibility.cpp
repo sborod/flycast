@@ -98,6 +98,29 @@ static void checkScreen()
 	assert(flipped.mayBeVisible(strip()));
 }
 
+static void checkTexture()
+{
+	rend_context ctx{};
+	ctx.isRTT = ctx.draw.independent = true;
+	ctx.idx = {0, 1, 2};
+	for (int width : {8, 64, 256, 1024})
+	{
+		const int height = width * 2 > 1024 ? 512 : width * 2;
+		ctx.draw.viewport = {width, height};
+		const auto m = TransformMatrix(ctx, width * 2, height * 2).GetNormalMatrix();
+		const StripVisibility view(ctx, m, screen);
+		const float x = float(width), y = float(height);
+		ctx.verts = {point(x + 4, 1), point(x + 8, 4), point(x + 8, 1)};
+		assert(!view.mayBeVisible(strip()));
+		ctx.verts[0].x = x;
+		assert(view.mayBeVisible(strip()));
+		ctx.verts = {point(1, y + 4), point(4, y + 4), point(2, y + 8)};
+		assert(!view.mayBeVisible(strip()));
+		ctx.verts[0].y = y - 1;
+		assert(view.mayBeVisible(strip()));
+	}
+}
+
 static void checkIndices()
 {
 	rend_context ctx{};
@@ -263,6 +286,7 @@ static void checkRandom()
 int main()
 {
 	checkScreen();
+	checkTexture();
 	checkIndices();
 	checkFallbacks();
 	checkRandom();

@@ -10,8 +10,8 @@ namespace gles {
 
 // For gles/gldraw.cpp::DrawList only. Borrow the scene whose buffers were
 // uploaded, with ShaderUniforms.ndcMat, for one list. drawSorted uses other
-// ranges. This proves absence of fragments only: a later textured draw with a
-// null cache entry can still depend on the texture bound by SetGPState.
+// ranges. A GPU-only RTT uses the same vertex shader with its own captured
+// viewport. Never infer that viewport from the current screen dimensions.
 class StripVisibility
 {
 public:
@@ -29,7 +29,8 @@ public:
 		return; // The ordered comparisons below must reject NaNs and infinities.
 #endif
 		if (target.renderer != RenderType::OpenGL || !target.dreamcast || !target.gles3
-				|| !target.fixedRestart32 || target.emulateFramebuffer || scene.isRTT)
+				|| !target.fixedRestart32 || target.emulateFramebuffer
+				|| (scene.isRTT && !scene.draw.independent))
 			return;
 
 		// CalcMatrices: diagonal scale, XY translation, input and output w=1.

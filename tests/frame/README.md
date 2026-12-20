@@ -44,11 +44,13 @@ assertions enabled. It advances a virtual monotonic clock, including constant
 early requests, overload, pause, reset, mixed field durations and clock
 quantization. The audio tests compile the actual libretro buffer code.
 The AICA comparison requires the pre-optimization Git revision shown above.
-Omit `--compare` to run the mixer assertions without history. PVR covers the
-real TA parser, region traversal, worker and viewport calculations with
-test doubles for GL and DMA. The EGL test uses the local CoreELEC builder
-image with Mesa; it deliberately injects driver failures. Run local tests
-separately from source staging so temporary test files stay out of manifests.
+Omit `--compare` to run the mixer assertions without history. PVR checks store
+queue and DMA writes against the TA state machine, including split lists and
+capacity errors. It covers the parser, region traversal, worker and viewport
+calculations with test doubles for GL and DMA. The EGL test uses the local
+CoreELEC builder image with Mesa; it deliberately injects driver failures.
+Run local tests separately from source staging so temporary test files stay
+out of manifests.
 
 On a host with sanitizer support, repeat the PVR and custom texture tests
 with `CXXFLAGS='-O1 -g -fsanitize=thread'` and separately with
@@ -65,8 +67,11 @@ with `CXXFLAGS='-O1 -g -fsanitize=thread'` and separately with
   replacement discards the old base. A dependent patch resolves it once.
 * A GPU-only RTT reserves its destination while the guest is idle. During the
   draw, a dependent screen can capture the destination's address. GL publishes
-  the binding before sampling it. A fully captured screen holding the single
-  output reservation may finish that pass. A failure cancels the reservation.
+  the binding before sampling it. A new complete screen can supersede an
+  already pinned base during the pass. GL releases the old bindings before
+  pinning the replacement, which can reference the same cache entries.
+  A fully captured screen holding the single output reservation may finish
+  that pass. A failure cancels the reservation.
   VRAM writeback always completes before SH4 resumes.
 * A save waits for work using guest state and leaves pending screen history
   intact. Rendering option changes resolve the pending scene with the old
@@ -97,3 +102,7 @@ coverage. `pixels` spaces 90 calls apart and prints a fingerprint covering
 all RGB pixels of every new image. Compare equal field numbers from two
 builds. This deliberately slow test cannot measure throughput. PCM hashes
 include both signed channels, independent of packet boundaries.
+
+`rallypixels` uses the same input as `rally` and spaces out the draws around
+the second window. Compare the RGB hashes at calls 601–1202 and the final PCM
+hash. Verify RTT coverage separately in the log. Allow at least 120 seconds.

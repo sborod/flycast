@@ -320,12 +320,15 @@ void DrawList(const std::vector<PolyParam>& gply, int first, int count)
 				&& params->isp.DepthMode == 0)
 			// depthFunc = never
 			continue;
-		SetGPState<Type,SortingEnabled>(params);
 #ifdef LIBRETRO_FRAME_CLOCK
-		if (view.mayBeVisible(*params))
+		// Each surviving draw sets its own clipping, shader and sampler,
+		// including an explicit unbind for a missing texture.
+		if (!view.mayBeVisible(*params))
+			continue;
 #endif
-			glDrawElements(GL_TRIANGLE_STRIP, params->count, gl.index_type,
-					(GLvoid*)(gl.get_index_size() * params->first));
+		SetGPState<Type,SortingEnabled>(params);
+		glDrawElements(GL_TRIANGLE_STRIP, params->count, gl.index_type,
+				(GLvoid*)(gl.get_index_size() * params->first));
 		glCheck();
 	}
 }

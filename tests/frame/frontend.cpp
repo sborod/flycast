@@ -23,6 +23,13 @@ double fps;
 bool reject;
 bool rally;
 bool pixelsTest;
+// In the long comparison run, sample the second measurement window and
+// two following fields so the last asynchronous draw can be delivered.
+constexpr unsigned firstComparison = 601, lastComparison = 1202;
+bool comparePixels(unsigned field)
+{
+	return pixelsTest && (!rally || (field >= firstComparison && field <= lastComparison));
+}
 std::uint64_t pcmHash = 14695981039346656037ULL;
 unsigned nonzeroSamples;
 void require(bool condition, const char *why)
@@ -113,7 +120,7 @@ void video(const void *p, unsigned w, unsigned h, size_t pitch)
 	unsigned hash = 0;
 	for (unsigned i = 0; i < w*h; i += 83)
 		hash = hash * 33 + (pixels[i] & 0xffffff);
-	if (pixelsTest)
+	if (comparePixels(calls))
 	{
 		std::uint64_t full = 14695981039346656037ULL;
 		for (unsigned i = 0; i < w*h; ++i)
@@ -174,8 +181,9 @@ int main(int argc, char **argv)
 		return 2;
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	reject = argc == 5 && std::strcmp(argv[4], "reject") == 0;
-	rally = argc == 5 && std::strcmp(argv[4], "rally") == 0;
-	pixelsTest = argc == 5 && std::strcmp(argv[4], "pixels") == 0;
+	const bool rallyPixels = argc == 5 && std::strcmp(argv[4], "rallypixels") == 0;
+	rally = rallyPixels || (argc == 5 && std::strcmp(argv[4], "rally") == 0);
+	pixelsTest = rallyPixels || (argc == 5 && std::strcmp(argv[4], "pixels") == 0);
 	owner = std::this_thread::get_id();
 	scratch = argv[1];
 	retro_set_environment(environment);
@@ -202,15 +210,16 @@ int main(int argc, char **argv)
 	std::printf("first partial field %u\n", first);
 	if (rally || pixelsTest)
 	{
-		for (int i = 1; i < (pixelsTest ? 90 : 1800); ++i)
+		const unsigned runs = rally ? 1800 : 90;
+		for (unsigned i = 1; i < runs; ++i)
 		{
 			// Give every draw time to finish for comparisons by field number.
-			// Timing and throughput are measured in the separate match runs.
-			if (pixelsTest)
+			// Include a few lead-in fields to drain any outstanding draw.
+			if (pixelsTest && (!rally || (i + 5 >= firstComparison && i < lastComparison)))
 				std::this_thread::sleep_for(std::chrono::milliseconds(100));
 			const unsigned priorImages = images;
 			checkField(step());
-			if (pixelsTest && i >= 5)
+			if (comparePixels(calls) && i >= 5)
 				require(images == priorImages + 1, "missing comparison frame");
 		}
 		require(images && changes, "no moving image");
