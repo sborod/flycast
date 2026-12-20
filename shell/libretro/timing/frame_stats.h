@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
+#include "frame_clock.h"
+#include "../retro_audio.h"
+#include <libretro.h>
+
+namespace lr {
+
+// Diagnostics only: sampling is independent of the scheduling decisions.
+class FrameStats
+{
+public:
+	void reset() { calls = 0; }
+
+	void begin()
+	{
+		if (!calls)
+		{
+			start = FrameClock::Clock::now();
+			cycles = 0;
+			images = 0;
+			audio = retro_audio_stats();
+		}
+	}
+
+	void finish(std::uint64_t before, std::uint64_t after, bool image,
+			std::uint32_t frequency, retro_log_printf_t log)
+	{
+		if (after >= before)
+			cycles += after - before;
+		images += image;
+		if (++calls != 600)
+			return;
+		const double elapsed = std::chrono::duration<double>(FrameClock::Clock::now() - start).count();
+		if (log && elapsed > 0)
+		{
+			auto end = retro_audio_stats();
+			log(RETRO_LOG_INFO, "Flycast frame clock: %u calls, %u images, %llu cycles in %.6fs, SH4 %.2f%%, "
+					"PCM generated=%llu accepted=%llu dropped=%llu queued=%llu\n",
+					calls, images, (unsigned long long)cycles, elapsed, 100. * cycles / frequency / elapsed,
+					(unsigned long long)(end.generated - audio.generated),
+					(unsigned long long)(end.accepted - audio.accepted),
+					(unsigned long long)(end.dropped - audio.dropped), (unsigned long long)end.queued());
+		}
+		reset();
+	}
+
+private:
+	FrameClock::Time start;
+	RetroAudioStats audio;
+	std::uint64_t cycles = 0;
+	unsigned calls = 0, images = 0;
+};
+
+} // namespace lr

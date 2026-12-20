@@ -30,6 +30,41 @@ int main()
 		}
 	}
 
+	// A frontend that falls behind cannot purchase an unbounded burst
+	// later. Model both a slow renderer and the transition back to full speed.
+	for (const unsigned cycles : {pal, vga, boot})
+	{
+		Timeline delayed(hz);
+		auto now = epoch;
+		auto field = nanoseconds(5LL * cycles);
+		for (int step = 0; step < 1000; ++step)
+		{
+			auto start = delayed.begin(now, cycles);
+			assert(start <= now && now - start < field);
+			delayed.finish(0, cycles);
+			now += field * 5 / 4;
+		}
+		auto first = std::max(now, delayed.begin(now, cycles));
+		delayed.finish(0, cycles);
+		auto second = delayed.begin(first, cycles);
+		assert(first == now && second > first && second <= first + field);
+		delayed.finish(0, cycles);
+		assert(delayed.begin(second, cycles) == second + field);
+	}
+
+	// The phase follows actual cycle deltas, including scheduler quantization.
+	Timeline mixed(hz);
+	std::uint64_t total = 0;
+	for (int i = 0; i < 10000; ++i)
+	{
+		unsigned field = (i / 9) % 2 ? pal : vga;
+		auto granted = epoch + nanoseconds(5 * total);
+		assert(mixed.begin(granted, field) == granted);
+		unsigned delta = field + (i % 2 ? 1 : -1) * 112;
+		mixed.finish(total, total + delta);
+		total += delta;
+	}
+
 	Timeline clock(hz);
 	assert(clock.begin(epoch, boot) == epoch);
 	clock.finish(0, boot);
